@@ -20,7 +20,9 @@ around making that poll cheap, fast, and trustworthy.
   it came from him, not secrecy.
 - the manifest is separate, in the signed event itself, NOT inside the
   payload.
-- the payload lives at a url whose host ends in `.casuconsulto.click`.
+- the payload lives at a url whose host is the configured trusted
+  domain (default `casuconsulto.click`) or ends in
+  `.<trusted domain>`.
 - the harness is verifier / extractor, NOT a tool gate. an agent can
   always subvert a tool gate if it wanted to, so pretending the harness
   is a sandbox is theater. the harness's honest job is to prove
@@ -61,8 +63,9 @@ fields:
   may need to read. `outputs` is the list of files it may write results
   to. a `tools` / `permissions` field is reserved for later and is not
   enforced in v1.
-- `payload_url`: where the actual payload lives. host must end in
-  `.casuconsulto.click`.
+- `payload_url`: where the actual payload lives. host must be the
+  configured trusted domain or end in `.<trusted domain>` (default
+  `casuconsulto.click`).
 - `signature`: base64 ed25519 signature over the canonical json of
   `{id, type, timestamp, expires_at, manifest, payload_url}`.
   canonical json is `json.dumps(obj, sort_keys=true, separators=(',', ':'))`,
@@ -71,18 +74,43 @@ fields:
 the signature covers the manifest and the payload url together, so
 tampering with either breaks the signature. the payload content itself
 is NOT covered by the signature — it is trusted by virtue of living on
-a host oz controls (`*.casuconsulto.click`). if payload-content signing
-is ever needed, add a `payload_sha256` to the manifest and sign that.
+a host oz controls (the configured trusted domain, default
+`*.casuconsulto.click`). if payload-content signing is ever needed,
+add a `payload_sha256` to the manifest and sign that.
+
+## trusted domain config
+
+the trusted domain is a user config var, not hardcoded, so someone
+forking the repo can point it at their own domain.
+
+priority, first match wins:
+
+1. env var `WAKE_TRUSTED_DOMAIN`, e.g. `WAKE_TRUSTED_DOMAIN=example.com`.
+2. config file `~/.config/wake-trigger/config.json`, field
+   `trusted_domain`, e.g. `{"trusted_domain": "example.com"}`.
+3. default `casuconsulto.click`.
+
+the value is normalised: lowercase, scheme stripped, path stripped,
+userinfo and port stripped, leading dot stripped, trailing dot
+stripped. `https://Example.COM./payload` and `.example.com` both become
+`example.com`. a missing, unreadable, or empty config value just falls
+through to the next source.
+
+the host check is: host == trusted domain, or host ends with
+"." + trusted domain. `evilexample.com` and `example.com.evil.com`
+do not pass. the check runs first in the harness, before any download,
+and it is what the publisher checks at sign time too.
 
 ## harness order
 
 this order is the whole security model. do not reorder it.
 
-1. FIRST check the host ends with `.casuconsulto.click`. real suffix
-   check, not contains. the host is `casuconsulto.click` itself or ends
-   with `.casuconsulto.click`. anything else — including
-   `casuconsulto.click.evil.com` and `evilcasuconsulto.click` — is
-   rejected before download. no fetch, no verify, nothing.
+1. FIRST check the host against the configured trusted domain
+   (default `casuconsulto.click`). real suffix check, not contains.
+   the host is the trusted domain itself or ends with
+   `.<trusted domain>`. anything else — including
+   `casuconsulto.click.evil.com` and `evilcasuconsulto.click` under the
+   default — is rejected before download. no fetch, no verify, nothing.
 2. download the payload from that url. `curl --fail --silent --show-error
    --max-time 10`. a failed download is a rejection, no work done.
 3. verify the ed25519 signature. reconstruct the canonical json from
@@ -202,7 +230,8 @@ unknown types are rejected by the harness before any work.
 
 - `--type` — job type, must be in the closed set
 - `--manifest` — path to a manifest json file, or an inline json string
-- `--payload-url` — the payload url (host must end in `.casuconsulto.click`)
+- `--payload-url` — the payload url (host must be the configured
+  trusted domain or end in `.<trusted domain>`)
 - `--payload` — path to the payload json file (for local testing, the
   caller hosts it; the publisher does not host anything)
 - `--id` — optional, generated if omitted
@@ -218,7 +247,7 @@ signing is the only place the private key is read.
   harness verify path, confirm the reply appears in `spool/out/<id>.json`
   with status ok.
 - rejection paths, each must fail cleanly with an error and no work:
-  (a) host not ending `.casuconsulto.click`, e.g.
+  (a) host not the configured trusted domain, e.g. under the default
   `https://casuconsulto.click.evil.com/` or `https://example.com/` —
   must reject before download.
   (b) bad signature / tampered manifest or url.

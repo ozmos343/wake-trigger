@@ -1,10 +1,11 @@
 # wake-trigger
 
 pub-sub wake so scripts can trigger work in muse. a publisher signs an
-event, the event points at a payload on `*.casuconsulto.click`, a hook
-polling a spool file every 5 seconds wakes tacitus, tacitus calls the
-harness to verify and extract the payload, does the work, and writes
-the result back to a reply spool.
+event, the event points at a payload on the configured trusted domain
+(default `*.casuconsulto.click`), a hook polling a spool file every 5
+seconds wakes tacitus, tacitus calls the harness to verify and extract
+the payload, does the work, and writes the result back to a reply
+spool.
 
 design is in `SPEC.md`. this readme is the how-to.
 
@@ -66,9 +67,31 @@ openssl pkey -in keys/publisher-private.pem -pubout -out keys/publisher-public.p
 
 commit the public key, never the private key.
 
+## trusted domain
+
+the trusted domain is a user config var, not hardcoded, so a fork can
+use its own domain. the default is `casuconsulto.click`.
+
+priority, first match wins:
+
+1. env var, for one run:
+   `WAKE_TRUSTED_DOMAIN=example.com python3 harness/harness.py verify --event ...`
+2. config file, permanent: `~/.config/wake-trigger/config.json` with
+   `{"trusted_domain": "example.com"}`
+3. default `casuconsulto.click` if neither is set.
+
+the value is normalised: lowercase, scheme and path stripped, leading
+and trailing dots stripped. `https://Example.COM./` becomes
+`example.com`. the host check is host == domain or host ends with
+`.` + domain, and it runs first in the harness, before any download.
+
+the examples in this repo use the default domain. if you change the
+domain, point your payload urls at your own domain instead.
+
 ## publish a job
 
-host the payload json somewhere on `*.casuconsulto.click` first. then:
+host the payload json somewhere on the configured trusted domain
+(default `*.casuconsulto.click`) first. then:
 
 ```sh
 # test-echo, payload at https://test.casuconsulto.click/payload/<id>.json
@@ -133,9 +156,11 @@ runs after harness verification.
   covers id, type, timestamp, expires_at, manifest, payload_url.
   payload content is trusted by virtue of living on a host oz
   controls. do not point payload_url at a host you do not control.
-- the host check is a suffix check: host is `casuconsulto.click` or
-  ends with `.casuconsulto.click`. `casuconsulto.click.evil.com`
-  does not pass.
+- the host check is a suffix check against the configured trusted
+  domain (default `casuconsulto.click`): host is the domain or ends
+  with `.` + domain. `casuconsulto.click.evil.com` does not pass
+  under the default. change the domain with `WAKE_TRUSTED_DOMAIN`
+  or `~/.config/wake-trigger/config.json`, see above.
 - expired and replayed events are rejected. an id may only be used
   once, ever. seen ids live in
   `~/hooks/state/wake-trigger/seen-ids`.
