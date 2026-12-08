@@ -1,0 +1,1 @@
+{"inputs":["https://wordspace.casuconsulto.click/","~/workspace/etymology-explorer/build/deploy-wordspace.sh","~/workspace/vercel-apps/wordspace/index.html"],"outputs":["~/hooks/spool/out/<id>.json","~/workspace/vercel-apps/wordspace/index.html"]}

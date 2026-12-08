@@ -1,0 +1,1 @@
+{"export_path":null,"note":"run deploy-wordspace.sh with no argument (reuse current deploy copy). if export_path is set, pass it as the argument. the artifact export itself is an agent step, there is no cli for it."}

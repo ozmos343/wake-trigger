@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""wake-trigger harness — verifier / extractor + publisher signer.
+
+python3 stdlib only. ed25519 sign/verify shells out to openssl.
+curl downloads the payload. no pip installs, no cryptography module.
+
+usage:
+  harness.py sign --type test-echo --manifest manifest.json \
+    --payload-url https://test.casuconsulto.click/payload/<id>.json
+  harness.py verify --event ~/hooks/spool/in/<id>.json
+
+verify order is the security model, do not reorder:
+  1. host check first — payload_url host must end with
+     .casuconsulto.click (suffix check, not contains). reject before
+     any download.
+  2. download the payload with curl.
+  3. verify the ed25519 signature over canonical json of
+     {id, type, timestamp, expires_at, manifest, payload_url}.
+  4. check id / timestamp / expiry / replay (seen-ids list).
+  5. print verified {id, type, manifest, payload, payload_url} on stdout.
+"""
+
+import argparse
+import base64
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import uuid
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
+
+JOB_TYPES = {"test-echo", "deploy-wordspace"}
+TRUSTED_SUFFIX = ".casuconsulto.click"
+TRUSTED_HOST = "casuconsulto.click"
+MAX_FUTURE_SKEW_SECONDS = 600
+DEFAULT_TTL_SECONDS = 3600
+
+
+def eprint(*args):
+    print(*args, file=sys.stderr)
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def fmt_time(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_time(s):
+    # iso 8601 utc, e.g. 2026-12-08T03:50:00Z
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    return datetime.fromisoformat(s)
+
+
+def canonical_json(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def repo_root():
+    # harness/harness.py -> repo root is the parent of harness/
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def default_private_key():
+    return os.path.join(repo_root(), "keys", "publisher-private.pem")
+
+
+def default_public_key():
+    return os.path.join(repo_root(), "keys", "publisher-public.pem")
+
+
+def default_state_dir():
+    return os.path.expanduser("~/hooks/state/wake-trigger")
+
+
+def default_out_dir():
+    return os.path.expanduser("~/hooks/spool/in")
+
+
+def host_is_trusted(host):
+    if not host:
+        return False
+    host = host.lower()
+    return host == TRUSTED_HOST or host.endswith(TRUSTED_SUFFIX)
+
+
+def check_host_first(payload_url):
+    """step 1. returns (host, error). error is None on success."""
+    try:
+        parsed = urlparse(payload_url)
+    except Exception as exc:
+        return None, "invalid payload_url: %s" % exc
+    if parsed.scheme not in ("http", "https"):
+        return None, "untrusted payload_url scheme: %r" % parsed.scheme
+    host = (parsed.hostname or "").lower()
+    if not host_is_trusted(host):
+        return host, "untrusted host: %r (must end with .casuconsulto.click)" % host
+    return host, None
+
+
+def run_openssl_sign(private_key, data_bytes):
+    with tempfile.NamedTemporaryFile(delete=False) as msg_f:
+        msg_f.write(data_bytes)
+        msg_path = msg_f.name
+    sig_path = msg_path + ".sig"
+    try:
+        result = subprocess.run(
+            ["openssl", "pkeyutl", "-sign", "-inkey", private_key,
+             "-rawin", "-in", msg_path, "-out", sig_path],
+            capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError("openssl sign failed: %s" % result.stderr.strip())
+        with open(sig_path, "rb") as f:
+            return f.read()
+    finally:
+        for p in (msg_path, sig_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+def run_openssl_verify(public_key, data_bytes, signature_bytes):
+    with tempfile.NamedTemporaryFile(delete=False) as msg_f:
+        msg_f.write(data_bytes)
+        msg_path = msg_f.name
+    with tempfile.NamedTemporaryFile(delete=False) as sig_f:
+        sig_f.write(signature_bytes)
+        sig_path = sig_f.name
+    try:
+        result = subprocess.run(
+            ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", public_key,
+             "-rawin", "-sigfile", sig_path, "-in", msg_path],
+            capture_output=True, text=True)
+        return result.returncode == 0, result.stderr.strip()
+    finally:
+        for p in (msg_path, sig_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+def download_payload(payload_url):
+    """step 2. returns (payload_bytes, error)."""
+    cmd = ["curl", "--fail", "--silent", "--show-error", "--max-time", "10"]
+    resolve = os.environ.get("WAKE_CURL_RESOLVE", "").strip()
+    if resolve:
+        cmd += ["--resolve", resolve]
+    cmd.append(payload_url)
+    result = subprocess.run(cmd, capture_output=True)
+    if result.returncode != 0:
+        err = result.stderr.decode("utf-8", "replace").strip()
+        return None, "download failed: %s" % err
+    return result.stdout, None
+
+
+def load_manifest(arg):
+    # path to a json file, or an inline json string
+    if os.path.exists(arg):
+        with open(arg, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return json.loads(arg)
+
+
+def atomic_write_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.rename(tmp, path)
+
+
+def cmd_sign(args):
+    if args.type not in JOB_TYPES:
+        eprint("error: unknown job type: %r (allowed: %s)" % (args.type, sorted(JOB_TYPES)))
+        return 2
+    try:
+        manifest = load_manifest(args.manifest)
+    except Exception as exc:
+        eprint("error: bad manifest: %s" % exc)
+        return 2
+    if not isinstance(manifest, dict) or "inputs" not in manifest or "outputs" not in manifest:
+        eprint("error: manifest must be an object with inputs and outputs lists")
+        return 2
+    if not isinstance(manifest["inputs"], list) or not isinstance(manifest["outputs"], list):
+        eprint("error: manifest inputs and outputs must be lists")
+        return 2
+
+    # host check at sign time too — the publisher should not sign an
+    # untrusted url. tests that need a bad-host event craft it by hand.
+    _, host_err = check_host_first(args.payload_url)
+    if host_err:
+        eprint("error: %s" % host_err)
+        return 2
+
+    job_id = args.id or ("wt-%s-%s" % (fmt_time(now_utc()).replace(":", "").replace("-", "").replace("T", "-")[:15], uuid.uuid4().hex[:6]))
+    if args.timestamp:
+        ts = parse_time(args.timestamp)
+    else:
+        ts = now_utc()
+    if args.expires_at:
+        exp = parse_time(args.expires_at)
+    else:
+        exp = ts + timedelta(seconds=args.ttl_seconds)
+
+    signed = {
+        "id": job_id,
+        "type": args.type,
+        "timestamp": fmt_time(ts),
+        "expires_at": fmt_time(exp),
+        "manifest": manifest,
+        "payload_url": args.payload_url,
+    }
+    try:
+        sig_bytes = run_openssl_sign(args.private_key, canonical_json(signed))
+    except Exception as exc:
+        eprint("error: signing failed: %s" % exc)
+        return 2
+    event = dict(signed)
+    event["signature"] = base64.b64encode(sig_bytes).decode("ascii")
+
+    out_dir = os.path.expanduser(args.out_dir)
+    out_path = os.path.join(out_dir, job_id + ".json")
+    atomic_write_json(out_path, event)
+    print(json.dumps({"id": job_id, "path": out_path}, sort_keys=True))
+    return 0
+
+
+def cmd_verify(args):
+    try:
+        with open(args.event, "r", encoding="utf-8") as f:
+            event = json.load(f)
+    except Exception as exc:
+        eprint("error: cannot read event: %s" % exc)
+        return 2
+    for field in ("id", "type", "timestamp", "expires_at", "manifest", "payload_url", "signature"):
+        if field not in event:
+            eprint("error: missing field: %s" % field)
+            return 2
+
+    # step 1: host check FIRST, before any download.
+    _, host_err = check_host_first(event["payload_url"])
+    if host_err:
+        eprint("error: %s" % host_err)
+        return 3
+
+    # step 2: download.
+    payload_bytes, dl_err = download_payload(event["payload_url"])
+    if dl_err:
+        eprint("error: %s" % dl_err)
+        return 3
+    try:
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except Exception as exc:
+        eprint("error: payload is not valid json: %s" % exc)
+        return 3
+
+    # step 3: signature verify.
+    signed = {
+        "id": event["id"],
+        "type": event["type"],
+        "timestamp": event["timestamp"],
+        "expires_at": event["expires_at"],
+        "manifest": event["manifest"],
+        "payload_url": event["payload_url"],
+    }
+    try:
+        sig_bytes = base64.b64decode(event["signature"], validate=True)
+    except Exception as exc:
+        eprint("error: bad signature encoding: %s" % exc)
+        return 3
+    ok, openssl_err = run_openssl_verify(args.public_key, canonical_json(signed), sig_bytes)
+    if not ok:
+        eprint("error: bad signature: %s" % openssl_err)
+        return 3
+
+    # step 4: type, time, expiry, replay.
+    if event["type"] not in JOB_TYPES:
+        eprint("error: unknown job type: %r" % event["type"])
+        return 3
+    try:
+        ts = parse_time(event["timestamp"])
+        exp = parse_time(event["expires_at"])
+    except Exception as exc:
+        eprint("error: bad timestamp: %s" % exc)
+        return 3
+    now = now_utc()
+    if (ts - now).total_seconds() > MAX_FUTURE_SKEW_SECONDS:
+        eprint("error: timestamp too far in the future")
+        return 3
+    if exp <= now:
+        eprint("error: event expired at %s" % event["expires_at"])
+        return 3
+    if ts >= exp:
+        eprint("error: expires_at must be after timestamp")
+        return 3
+    if not isinstance(event["manifest"], dict) or "inputs" not in event["manifest"] or "outputs" not in event["manifest"]:
+        eprint("error: manifest must have inputs and outputs")
+        return 3
+
+    state_dir = os.path.expanduser(args.state_dir)
+    seen_path = os.path.join(state_dir, "seen-ids")
+    seen = set()
+    if os.path.exists(seen_path):
+        with open(seen_path, "r", encoding="utf-8") as f:
+            seen = {line.strip() for line in f if line.strip()}
+    if event["id"] in seen:
+        eprint("error: replay: id already seen: %s" % event["id"])
+        return 3
+
+    # step 5: record the id, then hand back verified payload + manifest.
+    if args.record:
+        os.makedirs(state_dir, exist_ok=True)
+        with open(seen_path, "a", encoding="utf-8") as f:
+            f.write(event["id"] + "\n")
+
+    out = {
+        "id": event["id"],
+        "type": event["type"],
+        "manifest": event["manifest"],
+        "payload": payload,
+        "payload_url": event["payload_url"],
+    }
+    print(json.dumps(out, sort_keys=True))
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="wake-trigger harness: sign + verify")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_sign = sub.add_parser("sign", help="sign an event and write it to the spool")
+    p_sign.add_argument("--type", required=True, help="job type, e.g. test-echo")
+    p_sign.add_argument("--manifest", required=True, help="path to manifest json, or inline json")
+    p_sign.add_argument("--payload-url", required=True)
+    p_sign.add_argument("--id", default=None)
+    p_sign.add_argument("--ttl-seconds", type=int, default=DEFAULT_TTL_SECONDS)
+    p_sign.add_argument("--timestamp", default=None, help="override, for tests")
+    p_sign.add_argument("--expires-at", default=None, help="override, for tests")
+    p_sign.add_argument("--private-key", default=None)
+    p_sign.add_argument("--out-dir", default=None)
+
+    p_verify = sub.add_parser("verify", help="verify an event: host, download, signature, time, replay")
+    p_verify.add_argument("--event", required=True)
+    p_verify.add_argument("--public-key", default=None)
+    p_verify.add_argument("--state-dir", default=None)
+    p_verify.add_argument("--record", dest="record", action="store_true", default=True)
+    p_verify.add_argument("--no-record", dest="record", action="store_false")
+
+    args = parser.parse_args()
+    if args.command == "sign":
+        if args.private_key is None:
+            args.private_key = default_private_key()
+        if args.out_dir is None:
+            args.out_dir = default_out_dir()
+        return cmd_sign(args)
+    if args.command == "verify":
+        if args.public_key is None:
+            args.public_key = default_public_key()
+        if args.state_dir is None:
+            args.state_dir = default_state_dir()
+        return cmd_verify(args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
