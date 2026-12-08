@@ -10,8 +10,9 @@ usage:
   harness.py verify --event ~/hooks/spool/in/<id>.json
 
 verify order is the security model, do not reorder:
-  1. host check first — payload_url host must end with
-     .casuconsulto.click (suffix check, not contains). reject before
+  1. host check first — payload_url host must be the configured
+     trusted domain (default casuconsulto.click) or end with
+     .<trusted domain> (suffix check, not contains). reject before
      any download.
   2. download the payload with curl.
   3. verify the ed25519 signature over canonical json of
@@ -32,8 +33,9 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 JOB_TYPES = {"test-echo", "deploy-wordspace"}
-TRUSTED_SUFFIX = ".casuconsulto.click"
-TRUSTED_HOST = "casuconsulto.click"
+DEFAULT_TRUSTED_DOMAIN = "casuconsulto.click"
+TRUSTED_DOMAIN_ENV = "WAKE_TRUSTED_DOMAIN"
+TRUSTED_DOMAIN_CONFIG = "~/.config/wake-trigger/config.json"
 MAX_FUTURE_SKEW_SECONDS = 600
 DEFAULT_TTL_SECONDS = 3600
 
@@ -82,11 +84,59 @@ def default_out_dir():
     return os.path.expanduser("~/hooks/spool/in")
 
 
-def host_is_trusted(host):
+def normalize_domain(value):
+    """lowercase, strip scheme, path, userinfo, port, leading/trailing dots.
+
+    "https://Example.COM./payload" -> "example.com",
+    ".casuconsulto.click" -> "casuconsulto.click", "" -> "".
+    """
+    if value is None:
+        return ""
+    v = str(value).strip().lower()
+    if not v:
+        return ""
+    if "://" in v:
+        v = v.split("://", 1)[1]
+    v = v.split("/")[0]
+    if "@" in v:
+        v = v.rsplit("@", 1)[1]
+    if ":" in v:
+        v = v.split(":", 1)[0]
+    return v.strip(".")
+
+
+def trusted_domain():
+    """priority: WAKE_TRUSTED_DOMAIN env, then the config file, then default.
+
+    config file is ~/.config/wake-trigger/config.json, field
+    "trusted_domain", e.g. {"trusted_domain": "example.com"}.
+    a bad or missing config file just falls through to the default.
+    """
+    env_domain = normalize_domain(os.environ.get(TRUSTED_DOMAIN_ENV, ""))
+    if env_domain:
+        return env_domain
+    try:
+        path = os.path.expanduser(TRUSTED_DOMAIN_CONFIG)
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if isinstance(cfg, dict):
+                file_domain = normalize_domain(cfg.get("trusted_domain", ""))
+                if file_domain:
+                    return file_domain
+    except Exception:
+        pass
+    return DEFAULT_TRUSTED_DOMAIN
+
+
+def host_is_trusted(host, domain=None):
     if not host:
         return False
-    host = host.lower()
-    return host == TRUSTED_HOST or host.endswith(TRUSTED_SUFFIX)
+    host = host.lower().strip(".")
+    domain = normalize_domain(domain) if domain else trusted_domain()
+    if not domain:
+        return False
+    return host == domain or host.endswith("." + domain)
 
 
 def check_host_first(payload_url):
@@ -98,8 +148,9 @@ def check_host_first(payload_url):
     if parsed.scheme not in ("http", "https"):
         return None, "untrusted payload_url scheme: %r" % parsed.scheme
     host = (parsed.hostname or "").lower()
-    if not host_is_trusted(host):
-        return host, "untrusted host: %r (must end with .casuconsulto.click)" % host
+    domain = trusted_domain()
+    if not host_is_trusted(host, domain):
+        return host, "untrusted host: %r (must be %s or end with .%s)" % (host, domain, domain)
     return host, None
 
 

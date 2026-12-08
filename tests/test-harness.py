@@ -282,6 +282,81 @@ def main():
                   and "deploy-wordspace.sh" in res.get("summary", ""),
                   r2.stdout.strip() + r2.stderr.strip())
 
+        # 12. trusted domain is configurable: env var overrides the default
+        old_resolve = os.environ.get("WAKE_CURL_RESOLVE")
+        old_domain = os.environ.get("WAKE_TRUSTED_DOMAIN")
+        try:
+            # unit: normalisation strips scheme, path, dots, case, whitespace
+            check("trusted domain: normalise strips scheme/path/dots/case",
+                  H.normalize_domain("HTTPS://Example.TEST./payload") == "example.test"
+                  and H.normalize_domain(".casuconsulto.click") == "casuconsulto.click"
+                  and H.normalize_domain("  example.com  ") == "example.com"
+                  and H.normalize_domain("") == "")
+            # unit: config file is used when env is unset, env beats file
+            cfg_home = os.path.join(tmp, "cfg-home")
+            cfg_dir = os.path.join(cfg_home, ".config", "wake-trigger")
+            os.makedirs(cfg_dir)
+            with open(os.path.join(cfg_dir, "config.json"), "w") as f:
+                json.dump({"trusted_domain": "config.example"}, f)
+            old_home = os.environ.get("HOME")
+            os.environ["HOME"] = cfg_home
+            os.environ.pop("WAKE_TRUSTED_DOMAIN", None)
+            check("trusted domain: config file used when env unset",
+                  H.trusted_domain() == "config.example")
+            os.environ["WAKE_TRUSTED_DOMAIN"] = "env.example"
+            check("trusted domain: env beats config file",
+                  H.trusted_domain() == "env.example")
+            if old_home is None:
+                del os.environ["HOME"]
+            else:
+                os.environ["HOME"] = old_home
+
+            # live: with WAKE_TRUSTED_DOMAIN=example.test, an
+            # app.example.test payload verifies, casuconsulto.click fails
+            os.environ["WAKE_TRUSTED_DOMAIN"] = "example.test"
+            os.environ["WAKE_CURL_RESOLVE"] = "app.example.test:%d:127.0.0.1" % port
+            custom_url = "http://app.example.test:%d/payload/test-echo.json" % port
+            custom_manifest = {"inputs": [custom_url], "outputs": ["~/hooks/spool/out/x.json"]}
+            ev = make_event("wt-test-014", "test-echo", custom_url, custom_manifest)
+            r = verify_event(ev, state, record=True)
+            ok = r.returncode == 0
+            if ok:
+                try:
+                    ok = json.loads(r.stdout)["payload"].get("message") == "hello from the wake-trigger test payload"
+                except Exception:
+                    ok = False
+            check("trusted domain: custom domain verifies", ok, r.stderr.strip())
+            ev = make_event("wt-test-015", "test-echo", payload_url, manifest)
+            r = verify_event(ev, state, record=False)
+            check("trusted domain: default domain fails under custom config",
+                  r.returncode != 0 and "untrusted host" in r.stderr, r.stderr.strip())
+            # lookalikes under the custom domain are still rejected
+            for bad_id, bad_url in (
+                ("wt-test-016", "https://evilexample.test/payload.json"),
+                ("wt-test-017", "https://example.test.evil.com/payload.json"),
+                ("wt-test-018", "https://badexample.test/payload.json"),
+            ):
+                ev = make_event(bad_id, "test-echo", bad_url, custom_manifest)
+                r = verify_event(ev, state, record=False)
+                check("trusted domain: reject lookalike %s" % bad_url.split("/")[2],
+                      r.returncode != 0 and "untrusted host" in r.stderr, r.stderr.strip())
+            # default restored: casuconsulto.click verifies again
+            os.environ.pop("WAKE_TRUSTED_DOMAIN", None)
+            os.environ["WAKE_CURL_RESOLVE"] = old_resolve
+            ev = make_event("wt-test-019", "test-echo", payload_url, manifest)
+            r = verify_event(ev, state, record=True)
+            check("trusted domain: default restored, casuconsulto.click verifies",
+                  r.returncode == 0, r.stderr.strip())
+        finally:
+            if old_domain is None:
+                os.environ.pop("WAKE_TRUSTED_DOMAIN", None)
+            else:
+                os.environ["WAKE_TRUSTED_DOMAIN"] = old_domain
+            if old_resolve is None:
+                os.environ.pop("WAKE_CURL_RESOLVE", None)
+            else:
+                os.environ["WAKE_CURL_RESOLVE"] = old_resolve
+
         httpd.shutdown()
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
