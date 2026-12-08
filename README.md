@@ -27,6 +27,7 @@ design is in `SPEC.md`. this readme is the how-to.
 SPEC.md               settled architecture
 README.md             this file
 harness/harness.py    sign + verify, python3 stdlib only, openssl for ed25519
+harness/worker.py     run a verified job, write the result atomically to spool/out/
 hooks/wake-spool.sh   hook poll script (live copy: ~/hooks/scripts/wake-spool.sh)
 hooks/PROMPT.md       fixed worker instruction, registered with the hook
 keys/publisher-public.pem   committed. the private key is NOT in git.
@@ -99,6 +100,18 @@ prints the verified `{"id", "type", "manifest", "payload",
 "payload_url"}` on stdout, exits 0 on success, non-zero with a clear
 error on any failure. the host check runs first and rejects before
 any download.
+
+## run a verified job
+
+```sh
+python3 harness/harness.py verify --event ~/hooks/spool/processing/<id>.json \
+  | python3 harness/worker.py
+```
+
+the worker runs the job for its type and writes the result atomically
+to `~/hooks/spool/out/<id>.json`. add `--dry-run` to check a
+deploy-wordspace job without deploying. this is what the hook worker
+runs after harness verification.
 
 ## job types
 

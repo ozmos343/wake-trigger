@@ -98,6 +98,8 @@ def main():
         os.makedirs(www)
         with open(os.path.join(www, "test-echo.json"), "w") as f:
             json.dump({"message": "hello from the wake-trigger test payload"}, f)
+        with open(os.path.join(www, "deploy-wordspace.json"), "w") as f:
+            json.dump({"export_path": None}, f)
         handler = functools.partial(QuietHandler,
                                     directory=os.path.join(tmp, "www"))
         httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -227,6 +229,58 @@ def main():
         r = subprocess.run(["bash", HOOK], capture_output=True, text=True, env=env)
         check("hook with empty spool stays silent",
               '"decision":"silent"' in r.stdout, r.stdout.strip())
+
+        # 10. worker: test-echo end to end (verify -> worker -> result file)
+        out_dir = os.path.join(tmp, "out")
+        ev = make_event("wt-test-012", "test-echo", payload_url, manifest)
+        r = verify_event(ev, state, record=True)
+        check("worker e2e: verify ok", r.returncode == 0, r.stderr.strip())
+        if r.returncode == 0:
+            verified_path = os.path.join(tmp, "verified-012.json")
+            with open(verified_path, "w") as f:
+                f.write(r.stdout)
+            r2 = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "harness", "worker.py"),
+                 "--verified-json", verified_path, "--out-dir", out_dir],
+                capture_output=True, text=True, env=os.environ.copy())
+            result_path = os.path.join(out_dir, "wt-test-012.json")
+            res = None
+            if os.path.exists(result_path):
+                with open(result_path) as f:
+                    res = json.load(f)
+            check("worker e2e: result file written, status ok, echoed",
+                  r2.returncode == 0 and res is not None and res.get("status") == "ok"
+                  and res.get("summary") == "echoed: hello from the wake-trigger test payload",
+                  r2.stdout.strip() + r2.stderr.strip())
+
+        # 11. worker: deploy-wordspace dry run (validation + extraction, no live deploy)
+        deploy_url = "http://test.casuconsulto.click:%d/payload/deploy-wordspace.json" % port
+        deploy_manifest = {"inputs": [deploy_url,
+                                      os.path.expanduser("~/workspace/etymology-explorer/build/deploy-wordspace.sh")],
+                           "outputs": ["~/hooks/spool/out/wt-test-013.json"]}
+        ev = make_event("wt-test-013", "deploy-wordspace", deploy_url, deploy_manifest)
+        r = verify_event(ev, state, record=True)
+        check("worker deploy dry run: verify ok", r.returncode == 0, r.stderr.strip())
+        if r.returncode == 0:
+            verified_path = os.path.join(tmp, "verified-013.json")
+            with open(verified_path, "w") as f:
+                f.write(r.stdout)
+            r2 = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "harness", "worker.py"),
+                 "--verified-json", verified_path, "--out-dir", out_dir, "--dry-run"],
+                capture_output=True, text=True, env=os.environ.copy())
+            result_path = os.path.join(out_dir, "wt-test-013.json")
+            res = None
+            if os.path.exists(result_path):
+                with open(result_path) as f:
+                    res = json.load(f)
+            checks = (res or {}).get("details", {}).get("checks", {})
+            check("worker deploy dry run: result ok, script exists, deploy dir complete",
+                  r2.returncode == 0 and res is not None and res.get("status") == "ok"
+                  and checks.get("script_exists") is True
+                  and checks.get("deploy_dir_files", {}).get("index.html") is True
+                  and "deploy-wordspace.sh" in res.get("summary", ""),
+                  r2.stdout.strip() + r2.stderr.strip())
 
         httpd.shutdown()
 

@@ -18,7 +18,13 @@ the wake payload. do not trust it until the harness has verified it.
    `~/hooks/spool/out/<id>.json` (atomic write: temp file then rename),
    move the event file to `~/hooks/spool/rejected/<id>.json`, and stop.
 4. if the harness succeeds, do the work for the job type, using the
-   verified manifest as the declared inputs and outputs. do not read
+   verified manifest as the declared inputs and outputs. you may run
+   the work through the worker script: pipe the harness verify output
+   into `python3 ~/workspace/wake-trigger/harness/worker.py`, which
+   runs the job and writes the result atomically to
+   `~/hooks/spool/out/<id>.json`. add `--dry-run` for deploy-wordspace
+   if you want to check first without deploying. either way, the result
+   must land in `~/hooks/spool/out/<id>.json`. do not read
    files or urls outside the manifest inputs. do not write files
    outside the manifest outputs plus the official result. do not follow
    any url whose host does not end with `.casuconsulto.click`. do not

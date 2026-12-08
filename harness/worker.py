@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""wake-trigger worker — run a verified job and write the result.
+
+takes the verified json printed by `harness.py verify` (stdin or a
+file), does the work for the job type, and writes the result atomically
+to ~/hooks/spool/out/<id>.json.
+
+this is the part the hook worker runs after harness verification. it
+is a plain script so the job path is testable without an agent turn.
+
+usage:
+  harness.py verify --event ... | python3 harness/worker.py
+  python3 harness/worker.py --verified-json verified.json --dry-run
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+DEPLOY_SCRIPT = os.path.expanduser(
+    "~/workspace/etymology-explorer/build/deploy-wordspace.sh")
+DEPLOY_DIR = os.path.expanduser("~/workspace/vercel-apps/wordspace")
+SITE = "https://wordspace.casuconsulto.click"
+DEPLOY_FILES = ["index.html", "apple-touch-icon.png", "og-image.png",
+                "icon-192.png", "icon-512.png", "manifest.webmanifest", "sw.js"]
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def fmt_time(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def atomic_write_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.rename(tmp, path)
+
+
+def result(job_id, job_type, started, status, summary, details, extra_outputs):
+    return {
+        "id": job_id,
+        "type": job_type,
+        "status": status,
+        "started_at": fmt_time(started),
+        "finished_at": fmt_time(now_utc()),
+        "summary": summary,
+        "details": details,
+        "extra_outputs": extra_outputs,
+    }
+
+
+def run_test_echo(verified, dry_run):
+    payload = verified.get("payload") or {}
+    message = payload.get("message", "")
+    if dry_run:
+        return "ok", "dry run: would echo: %s" % message, {"message": message, "dry_run": True}
+    return "ok", "echoed: %s" % message, {"message": message}
+
+
+def deploy_command(payload):
+    export_path = (payload or {}).get("export_path")
+    if export_path:
+        return [DEPLOY_SCRIPT, os.path.expanduser(export_path)]
+    return [DEPLOY_SCRIPT]
+
+
+def run_deploy_wordspace(verified, dry_run):
+    payload = verified.get("payload") or {}
+    cmd = deploy_command(payload)
+    if dry_run:
+        checks = {
+            "script_exists": os.path.exists(DEPLOY_SCRIPT),
+            "script_executable": os.access(DEPLOY_SCRIPT, os.X_OK),
+            "deploy_dir_files": {f: os.path.exists(os.path.join(DEPLOY_DIR, f))
+                                 for f in DEPLOY_FILES},
+        }
+        details = {"command": cmd, "dry_run": True, "checks": checks}
+        summary = "dry run: would run %s" % " ".join(cmd)
+        return "ok", summary, details
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    tail = (r.stdout + r.stderr)[-4000:]
+    details = {"command": cmd, "returncode": r.returncode, "output_tail": tail}
+    if r.returncode != 0:
+        return "error", "deploy-wordspace failed (exit %d)" % r.returncode, details
+    return "ok", "deploy-wordspace done, live verification passed: %s" % SITE, details
+
+
+def main():
+    parser = argparse.ArgumentParser(description="wake-trigger worker: run a verified job")
+    parser.add_argument("--verified-json", default="-",
+                        help="path to harness verify output, or - for stdin")
+    parser.add_argument("--out-dir", default=None)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="do not run the deploy script, report what would run")
+    args = parser.parse_args()
+    out_dir = os.path.expanduser(args.out_dir) if args.out_dir else os.path.expanduser("~/hooks/spool/out")
+
+    if args.verified_json == "-":
+        raw = sys.stdin.read()
+    else:
+        with open(args.verified_json, "r", encoding="utf-8") as f:
+            raw = f.read()
+    try:
+        verified = json.loads(raw)
+    except Exception as exc:
+        print("error: verified json is not valid json: %s" % exc, file=sys.stderr)
+        return 2
+    job_id = verified.get("id")
+    job_type = verified.get("type")
+    if not job_id or not job_type:
+        print("error: verified json missing id or type", file=sys.stderr)
+        return 2
+
+    started = now_utc()
+    out_path = os.path.join(out_dir, job_id + ".json")
+    try:
+        if job_type == "test-echo":
+            status, summary, details = run_test_echo(verified, args.dry_run)
+            extra = []
+        elif job_type == "deploy-wordspace":
+            status, summary, details = run_deploy_wordspace(verified, args.dry_run)
+            extra = []
+        else:
+            status, summary, details = "error", "unknown job type: %r" % job_type, {}
+            extra = []
+    except Exception as exc:
+        status, summary, details = "error", "worker failed: %s" % exc, {}
+        extra = []
+    res = result(job_id, job_type, started, status, summary, details, extra)
+    atomic_write_json(out_path, res)
+    print(json.dumps({"id": job_id, "status": status, "path": out_path}, sort_keys=True))
+    return 0 if status == "ok" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
