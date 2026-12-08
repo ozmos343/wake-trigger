@@ -1,0 +1,133 @@
+# wake-trigger
+
+pub-sub wake so scripts can trigger work in muse. a publisher signs an
+event, the event points at a payload on `*.casuconsulto.click`, a hook
+polling a spool file every 5 seconds wakes tacitus, tacitus calls the
+harness to verify and extract the payload, does the work, and writes
+the result back to a reply spool.
+
+design is in `SPEC.md`. this readme is the how-to.
+
+## what it is
+
+- v1 uses a local spool file as the queue. no broker yet, that is v2.
+- events are signed with ed25519, not encrypted. what matters is proof
+  the event came from oz, not secrecy.
+- the harness is verifier / extractor, not a tool gate. it checks the
+  host first, downloads the payload, verifies the signature, checks
+  id / timestamp / expiry / replay, and hands back the verified
+  payload + manifest. the worker then does the work however it
+  decides.
+- job types are a closed set: `test-echo` and `deploy-wordspace`.
+  unknown types are rejected.
+
+## layout
+
+```
+SPEC.md               settled architecture
+README.md             this file
+harness/harness.py    sign + verify, python3 stdlib only, openssl for ed25519
+hooks/wake-spool.sh   hook poll script (live copy: ~/hooks/scripts/wake-spool.sh)
+hooks/PROMPT.md       fixed worker instruction, registered with the hook
+keys/publisher-public.pem   committed. the private key is NOT in git.
+tests/                test scripts and fixtures
+examples/             example event + manifest + payload
+```
+
+## install
+
+```sh
+git clone https://github.com/ozmos343/wake-trigger.git
+cd wake-trigger
+
+# spool + state dirs (live, not in the repo)
+mkdir -p ~/hooks/spool/in ~/hooks/spool/out ~/hooks/spool/processing ~/hooks/spool/rejected
+mkdir -p ~/hooks/state/wake-trigger
+mkdir -p ~/hooks/scripts
+
+# hook script
+cp hooks/wake-spool.sh ~/hooks/scripts/wake-spool.sh
+chmod +x ~/hooks/scripts/wake-spool.sh
+```
+
+the hook itself is registered by the main agent with the muse hooks
+tools, poll interval 5 seconds, prompt from `hooks/PROMPT.md`. it is
+not registered from the shell.
+
+keys: the private key lives at `keys/publisher-private.pem`, mode 600,
+never committed. if you are setting this up fresh, generate a pair:
+
+```sh
+openssl genpkey -algorithm ED25519 -out keys/publisher-private.pem
+chmod 600 keys/publisher-private.pem
+openssl pkey -in keys/publisher-private.pem -pubout -out keys/publisher-public.pem
+```
+
+commit the public key, never the private key.
+
+## publish a job
+
+host the payload json somewhere on `*.casuconsulto.click` first. then:
+
+```sh
+# test-echo, payload at https://test.casuconsulto.click/payload/<id>.json
+python3 harness/harness.py sign \
+  --type test-echo \
+  --manifest examples/test-echo-manifest.json \
+  --payload-url https://test.casuconsulto.click/payload/<id>.json \
+  --private-key keys/publisher-private.pem
+```
+
+this writes a signed event to `~/hooks/spool/in/<id>.json`. the hook
+picks it up within ~5 seconds, the worker verifies it through the
+harness, does the work, and writes the result to
+`~/hooks/spool/out/<id>.json`. poll that file for your id.
+
+for local testing, serve the payload from a tiny local http server and
+set `WAKE_CURL_RESOLVE=test.casuconsulto.click:80:127.0.0.1` so curl
+maps the trusted hostname to localhost. see `tests/README.md`.
+
+## verify a job by hand
+
+```sh
+python3 harness/harness.py verify \
+  --event ~/hooks/spool/in/<id>.json \
+  --public-key keys/publisher-public.pem
+```
+
+prints the verified `{"id", "type", "manifest", "payload",
+"payload_url"}` on stdout, exits 0 on success, non-zero with a clear
+error on any failure. the host check runs first and rejects before
+any download.
+
+## job types
+
+- `test-echo`: payload `{"message": "..."}`. worker echoes the message
+  back in the result. harmless, for end-to-end testing.
+- `deploy-wordspace`: worker runs
+  `~/workspace/etymology-explorer/build/deploy-wordspace.sh`
+  (with the export path from the payload if given, otherwise no
+  argument). the artifact export itself is still an agent step, there
+  is no cli for it. the deploy script builds, deploys via vercel, and
+  curl-verifies `https://wordspace.casuconsulto.click` live.
+
+## sharp edges
+
+- the harness does NOT sandbox the worker. it proves a message came
+  from oz. a worker that wanted to go around it could. that is
+  accepted, stated in the spec, not a bug to fix in v1.
+- the payload content is NOT covered by the signature. the signature
+  covers id, type, timestamp, expires_at, manifest, payload_url.
+  payload content is trusted by virtue of living on a host oz
+  controls. do not point payload_url at a host you do not control.
+- the host check is a suffix check: host is `casuconsulto.click` or
+  ends with `.casuconsulto.click`. `casuconsulto.click.evil.com`
+  does not pass.
+- expired and replayed events are rejected. an id may only be used
+  once, ever. seen ids live in
+  `~/hooks/state/wake-trigger/seen-ids`.
+- the private key is the whole trust root. if it leaks, anyone can
+  sign valid-looking jobs. rotate it immediately (new pair, new
+  public key committed) if you suspect a leak.
+- the hook is the only thing that wakes tacitus. if the hook is
+  disabled, jobs sit in `spool/in/` and nothing happens.
