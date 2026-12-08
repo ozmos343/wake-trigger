@@ -226,7 +226,9 @@ signing is the only place the private key is read.
   `test.casuconsulto.click` to 127.0.0.1, so the host check passes and
   the download path is exercised for real. the harness accepts
   `WAKE_CURL_RESOLVE` (e.g. `test.casuconsulto.click:80:127.0.0.1`)
-  for this purpose only. do not weaken the host check for production
+  for this purpose only, and in that mode it passes `--noproxy '*'`
+  to curl so the test fetch goes direct to localhost instead of
+  through the egress proxy. do not weaken the host check for production
   to make tests pass.
 
 ## what this does NOT do

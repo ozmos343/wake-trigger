@@ -151,7 +151,11 @@ def download_payload(payload_url):
     cmd = ["curl", "--fail", "--silent", "--show-error", "--max-time", "10"]
     resolve = os.environ.get("WAKE_CURL_RESOLVE", "").strip()
     if resolve:
-        cmd += ["--resolve", resolve]
+        # test mode only: the resolve maps a trusted hostname to
+        # localhost, so bypass the egress proxy or it will try to fetch
+        # the test hostname through the proxy and fail. production
+        # downloads (no WAKE_CURL_RESOLVE) keep the normal proxy.
+        cmd += ["--noproxy", "*", "--resolve", resolve]
     cmd.append(payload_url)
     result = subprocess.run(cmd, capture_output=True)
     if result.returncode != 0:

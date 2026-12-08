@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""tests for wake-trigger harness + hook script. run: python3 tests/test-harness.py
+
+serves a test payload from a local http server and maps
+test.casuconsulto.click to 127.0.0.1 with curl --resolve, so the host
+check passes and the download path is exercised for real. nothing
+here weakens the host check.
+"""
+import base64
+import functools
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from datetime import datetime, timedelta, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "harness"))
+import harness as H  # noqa: E402
+
+PRIV = os.path.join(ROOT, "keys", "publisher-private.pem")
+PUB = os.path.join(ROOT, "keys", "publisher-public.pem")
+HARNESS = os.path.join(ROOT, "harness", "harness.py")
+HOOK = os.path.join(ROOT, "hooks", "wake-spool.sh")
+RUNTIME = os.path.expanduser("~/hooks/runtime/hatch_hook_runtime.sh")
+
+PASS = 0
+FAIL = 0
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print("PASS: %s" % name)
+    else:
+        FAIL += 1
+        print("FAIL: %s %s" % (name, detail))
+
+
+def fmt(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def sign_obj(obj):
+    sig = H.run_openssl_sign(PRIV, H.canonical_json(obj))
+    event = dict(obj)
+    event["signature"] = base64.b64encode(sig).decode("ascii")
+    return event
+
+
+def make_event(job_id, job_type, payload_url, manifest, ts=None, exp=None):
+    ts = ts or now()
+    exp = exp or (ts + timedelta(seconds=3600))
+    obj = {
+        "id": job_id,
+        "type": job_type,
+        "timestamp": fmt(ts),
+        "expires_at": fmt(exp),
+        "manifest": manifest,
+        "payload_url": payload_url,
+    }
+    return sign_obj(obj)
+
+
+def verify_event(event, state_dir, record=True):
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(event, f)
+        path = f.name
+    try:
+        cmd = [sys.executable, HARNESS, "verify", "--event", path,
+               "--public-key", PUB, "--state-dir", state_dir]
+        if not record:
+            cmd.append("--no-record")
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           env=os.environ.copy())
+        return r
+    finally:
+        os.unlink(path)
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        # payload server: serve tmp/www on a free port
+        www = os.path.join(tmp, "www", "payload")
+        os.makedirs(www)
+        with open(os.path.join(www, "test-echo.json"), "w") as f:
+            json.dump({"message": "hello from the wake-trigger test payload"}, f)
+        handler = functools.partial(QuietHandler,
+                                    directory=os.path.join(tmp, "www"))
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        os.environ["WAKE_CURL_RESOLVE"] = "test.casuconsulto.click:%d:127.0.0.1" % port
+        payload_url = "http://test.casuconsulto.click:%d/payload/test-echo.json" % port
+        manifest = {"inputs": [payload_url], "outputs": ["~/hooks/spool/out/x.json"]}
+        state = os.path.join(tmp, "state")
+
+        # 1. happy path: test-echo verifies, payload returned
+        ev = make_event("wt-test-001", "test-echo", payload_url, manifest)
+        r = verify_event(ev, state, record=True)
+        ok = r.returncode == 0
+        payload = None
+        if ok:
+            try:
+                payload = json.loads(r.stdout)["payload"]
+            except Exception:
+                ok = False
+        check("test-echo happy path verifies", ok, r.stderr.strip())
+        check("test-echo payload message returned",
+              payload and payload.get("message") == "hello from the wake-trigger test payload")
+
+        # 2a. host: casuconsulto.click.evil.com must reject before download
+        ev_bad = make_event("wt-test-002", "test-echo",
+                            "https://casuconsulto.click.evil.com/payload/test-echo.json", manifest)
+        r = verify_event(ev_bad, state, record=False)
+        check("reject host casuconsulto.click.evil.com",
+              r.returncode != 0 and "untrusted host" in r.stderr, r.stderr.strip())
+
+        # 2b. host: example.com must reject
+        ev_bad = make_event("wt-test-003", "test-echo",
+                            "https://example.com/payload.json", manifest)
+        r = verify_event(ev_bad, state, record=False)
+        check("reject host example.com",
+              r.returncode != 0 and "untrusted host" in r.stderr, r.stderr.strip())
+
+        # 2c. host: evilcasuconsulto.click (no dot) must reject
+        ev_bad = make_event("wt-test-004", "test-echo",
+                            "https://evilcasuconsulto.click/payload.json", manifest)
+        r = verify_event(ev_bad, state, record=False)
+        check("reject host evilcasuconsulto.click",
+              r.returncode != 0 and "untrusted host" in r.stderr, r.stderr.strip())
+
+        # 3. bad signature: tamper manifest after signing
+        ev = make_event("wt-test-005", "test-echo", payload_url, manifest)
+        ev["manifest"] = {"inputs": ["https://evil.example/"], "outputs": []}
+        r = verify_event(ev, state, record=False)
+        check("reject tampered manifest (bad signature)",
+              r.returncode != 0 and "bad signature" in r.stderr, r.stderr.strip())
+
+        # 4. expired event
+        past = now() - timedelta(seconds=7200)
+        ev = make_event("wt-test-006", "test-echo", payload_url, manifest,
+                        ts=past, exp=past + timedelta(seconds=3600))
+        r = verify_event(ev, state, record=False)
+        check("reject expired event",
+              r.returncode != 0 and "expired" in r.stderr, r.stderr.strip())
+
+        # 5. replay: same id twice, second must fail
+        ev = make_event("wt-test-007", "test-echo", payload_url, manifest)
+        r1 = verify_event(ev, state, record=True)
+        r2 = verify_event(ev, state, record=True)
+        check("replay: first use ok", r1.returncode == 0, r1.stderr.strip())
+        check("replay: second use rejected",
+              r2.returncode != 0 and "replay" in r2.stderr, r2.stderr.strip())
+
+        # 6. unknown job type
+        ev = make_event("wt-test-008", "do-anything", payload_url, manifest)
+        r = verify_event(ev, state, record=False)
+        check("reject unknown job type",
+              r.returncode != 0 and "unknown job type" in r.stderr, r.stderr.strip())
+
+        # 7. timestamp too far in the future
+        future = now() + timedelta(days=1)
+        ev = make_event("wt-test-009", "test-echo", payload_url, manifest,
+                        ts=future, exp=future + timedelta(seconds=3600))
+        r = verify_event(ev, state, record=False)
+        check("reject timestamp too far in future",
+              r.returncode != 0 and "future" in r.stderr, r.stderr.strip())
+
+        # 8. sign cli end to end: sign, then verify the file it wrote
+        out_dir = os.path.join(tmp, "spool-in")
+        os.makedirs(out_dir)
+        manifest_path = os.path.join(tmp, "manifest.json")
+        with open(manifest_path, "w") as f:
+            json.dump(manifest, f)
+        r = subprocess.run(
+            [sys.executable, HARNESS, "sign", "--type", "test-echo",
+             "--manifest", manifest_path, "--payload-url", payload_url,
+             "--id", "wt-test-010", "--private-key", PRIV, "--out-dir", out_dir],
+            capture_output=True, text=True, env=os.environ.copy())
+        check("sign cli writes event", r.returncode == 0 and os.path.exists(os.path.join(out_dir, "wt-test-010.json")), r.stderr.strip())
+        if r.returncode == 0:
+            r2 = subprocess.run(
+                [sys.executable, HARNESS, "verify", "--event", os.path.join(out_dir, "wt-test-010.json"),
+                 "--public-key", PUB, "--state-dir", state],
+                capture_output=True, text=True, env=os.environ.copy())
+            check("sign cli event verifies", r2.returncode == 0, r2.stderr.strip())
+
+        # 9. hook script: dry run must not consume, live run claims + wakes
+        home = os.path.join(tmp, "home")
+        for d in ("hooks/spool/in", "hooks/spool/processing", "hooks/spool/out"):
+            os.makedirs(os.path.join(home, d))
+        ev = make_event("wt-test-011", "test-echo", payload_url, manifest)
+        with open(os.path.join(home, "hooks/spool/in/wt-test-011.json"), "w") as f:
+            json.dump(ev, f)
+        env = os.environ.copy()
+        env["HOME"] = home
+        env["HATCH_HOOK_RUNTIME"] = RUNTIME
+        env["HATCH_HOOK_DRY_RUN"] = "1"
+        r = subprocess.run(["bash", HOOK], capture_output=True, text=True, env=env)
+        check("hook dry run stays silent and keeps the file",
+              "HATCH_HOOK_RESULT" in r.stdout and '"decision":"silent"' in r.stdout
+              and os.path.exists(os.path.join(home, "hooks/spool/in/wt-test-011.json")),
+              r.stdout.strip() + r.stderr.strip())
+        env["HATCH_HOOK_DRY_RUN"] = "0"
+        r = subprocess.run(["bash", HOOK], capture_output=True, text=True, env=env)
+        check("hook live run wakes and claims the file",
+              "HATCH_HOOK_RESULT" in r.stdout and '"decision":"wake"' in r.stdout
+              and os.path.exists(os.path.join(home, "hooks/spool/processing/wt-test-011.json"))
+              and not os.path.exists(os.path.join(home, "hooks/spool/in/wt-test-011.json")),
+              r.stdout.strip() + r.stderr.strip())
+        # no jobs left: silent
+        r = subprocess.run(["bash", HOOK], capture_output=True, text=True, env=env)
+        check("hook with empty spool stays silent",
+              '"decision":"silent"' in r.stdout, r.stdout.strip())
+
+        httpd.shutdown()
+
+    print("\n%d passed, %d failed" % (PASS, FAIL))
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

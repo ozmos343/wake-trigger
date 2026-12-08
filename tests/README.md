@@ -1,0 +1,25 @@
+# tests
+
+run: `python3 tests/test-harness.py`
+
+serves a test payload from a local http server and maps
+`test.casuconsulto.click` to 127.0.0.1 with curl `--resolve`, so the
+host check passes and the download path is exercised for real. nothing
+here weakens the host check.
+
+covers:
+
+- test-echo happy path: sign, verify, payload returned
+- rejection: host `casuconsulto.click.evil.com`, `example.com`,
+  `evilcasuconsulto.click` (no dot) — all rejected before download
+- rejection: tampered manifest (bad signature)
+- rejection: expired event
+- rejection: replayed id (second use fails)
+- rejection: unknown job type
+- rejection: timestamp too far in the future
+- sign cli end to end: sign writes an event file, verify accepts it
+- hook script: dry run stays silent and keeps the file, live run wakes
+  and claims the file to processing/, empty spool stays silent
+
+all state is in temp dirs. the real `~/hooks/spool/` and
+`~/hooks/state/` are not touched by these tests.
