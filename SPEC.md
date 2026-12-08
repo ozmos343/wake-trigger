@@ -106,6 +106,11 @@ any failure at any step exits non-zero, prints a clear error to stderr,
 does no work, and (when run from the worker) writes an error result to
 the reply spool.
 
+a `harness/worker.py` helper implements the worker side: it takes the
+harness verify output, runs the job for its type, and writes the result
+atomically to `~/hooks/spool/out/<id>.json`. `verify | worker` is the
+concrete pipeline; the hook worker prompt describes the same steps.
+
 ## key management
 
 - ed25519 keypair generated with `openssl genpkey -algorithm ED25519`.
