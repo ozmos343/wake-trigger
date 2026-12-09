@@ -33,7 +33,9 @@ config (env, or /home/ubuntu/bidipoqo/.env via systemd EnvironmentFile):
   BIDIPOQO_PUBLIC_BASE       — public base url for payload urls
                                (default https://api.casuconsulto.click:8003)
   BIDIPOQO_DATA_DIR          — sqlite dir (default ./data)
-  BIDIPOQO_HOST / BIDIPOQO_PORT — bind (default 127.0.0.1:8003)
+  BIDIPOQO_HOST / BIDIPOQO_PORT — bind (default 127.0.0.1:8004;
+  caddy terminates tls on public :8003 and proxies to :8004 — the
+  two ports must differ, see bidipoqo.service)
 
 fails closed at startup: if the passcode hash (or fallback passcode),
 the bridge token, or the publisher key is missing/unreadable, it logs

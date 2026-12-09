@@ -103,7 +103,7 @@ set -euo pipefail
 if grep -q "api.casuconsulto.click:8003" /etc/caddy/Caddyfile; then
   echo "caddy block already present"
 else
-  printf '\nhttps://api.casuconsulto.click:8003 {\n\treverse_proxy 127.0.0.1:8003\n}\n' | sudo tee -a /etc/caddy/Caddyfile >/dev/null
+  printf '\nhttps://api.casuconsulto.click:8003 {\n\treverse_proxy 127.0.0.1:8004\n}\n' | sudo tee -a /etc/caddy/Caddyfile >/dev/null
   sudo systemctl reload caddy
   echo "caddy block added + reloaded"
 fi
