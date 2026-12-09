@@ -14,6 +14,14 @@ SPOOL_IN="$HOME/hooks/spool/in"
 PROCESSING="$HOME/hooks/spool/processing"
 mkdir -p "$SPOOL_IN" "$PROCESSING"
 
+# bridge sync, best effort: pull bridged events down from the hub api
+# into the spool before checking, so a bridged event can be picked up
+# in this same poll. never breaks the hook: any failure is swallowed.
+# skipped in dry runs so a dry run moves nothing.
+if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]; then
+  python3 "$HOME/workspace/wake-trigger/bridge/bridge.py" sync 2>/dev/null || true
+fi
+
 # oldest *.json by mtime. empty output means no jobs.
 oldest="$(find "$SPOOL_IN" -maxdepth 1 -name '*.json' -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | head -n 1 | cut -d' ' -f2- || true)"
 

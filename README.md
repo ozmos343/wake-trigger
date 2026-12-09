@@ -29,6 +29,7 @@ SPEC.md               settled architecture
 README.md             this file
 harness/harness.py    sign + verify, python3 stdlib only, openssl for ed25519
 harness/worker.py     run a verified job, write the result atomically to spool/out/
+bridge/bridge.py      vm-side poller: hub api <-> spool (pending/claim/result)
 hooks/wake-spool.sh   hook poll script (live copy: ~/hooks/scripts/wake-spool.sh)
 hooks/PROMPT.md       fixed worker instruction, registered with the hook
 keys/publisher-public.pem   committed. the private key is NOT in git.
@@ -148,6 +149,32 @@ runs after harness verification.
   argument). the artifact export itself is still an agent step, there
   is no cli for it. the deploy script builds, deploys via vercel, and
   curl-verifies `https://wordspace.casuconsulto.click` live.
+
+## bridge (vercel to vm)
+
+the spool lives on this vm and the hub api runs on vercel, so the web
+form's events cannot land in `~/hooks/spool/in/` directly. the bridge
+closes the gap: `bridge/bridge.py sync`, run best-effort by the hook
+at the top of every poll, before the spool check.
+
+- token: `~/.config/bidipoqo/bridge.json`, mode 600,
+  `{"token": "..."}` — written by the hub worker. missing or
+  unreadable means a clean no-op, exit 0. no secrets in the script.
+- pull: `GET https://casuconsulto.click/api/bidipoqo/pending`
+  (`Authorization: Bearer <token>`) returns
+  `{ok, events: [...]}`; each event is atomic-written to
+  `~/hooks/spool/in/<id>.json`, then `POST /api/bidipoqo/claim {id}`.
+- push: result files in `~/hooks/spool/out/` whose id is not in
+  `~/hooks/state/wake-trigger/bridge-uploaded` are `POST`ed to
+  `/api/bidipoqo/result {id, result}` and marked uploaded on success.
+- lock: `~/hooks/state/wake-trigger/bridge.lock` (flock) — a sync
+  already running means this one skips.
+- failure: always exits 0, never raises, ~10s total budget, errors to
+  stderr only. the hook can never break because of the bridge.
+
+test it: `python3 tests/test-bridge.py` drives it against a local
+fake hub (8 checks: no-config no-op, wrong token, full round trip,
+result posted exactly once, locked skip).
 
 ## sharp edges
 

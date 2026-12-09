@@ -158,6 +158,8 @@ concrete pipeline; the hook worker prompt describes the same steps.
 ~/hooks/spool/out/         # official results: <id>.json
 ~/hooks/spool/rejected/    # events that failed validation, for inspection
 ~/hooks/state/wake-trigger/seen-ids  # one id per line, append-only
+~/hooks/state/wake-trigger/bridge-uploaded  # result ids already pushed to the hub
+~/hooks/state/wake-trigger/bridge.lock  # flock lockfile for bridge sync
 ```
 
 writes are atomic everywhere: write to a temp file in the same directory,
@@ -200,6 +202,38 @@ the event, wait for the verified payload + manifest, do the work per
 the manifest, write the result atomically to
 `~/hooks/spool/out/<id>.json`, plus any extra outputs listed in the
 manifest.
+
+## bridge (vercel to vm)
+
+the spool lives on this vm (`~/hooks/spool/in|out`) and the hub api
+runs on vercel — neither can see the other's filesystem. the bridge
+closes that gap: a vm-side poller (`bridge/bridge.py`, python3 stdlib
+only) that the hook runs best-effort at the top of every poll.
+
+flow, one `sync` run:
+
+1. read the bridge token from `~/.config/bidipoqo/bridge.json`
+   (mode 600, `{"token": "..."}`), written by the hub worker. a
+   missing, unreadable, or token-less file is a clean no-op, exit 0.
+2. take a flock lock on `~/hooks/state/wake-trigger/bridge.lock`.
+   if another sync is already running, skip, exit 0.
+3. `GET https://casuconsulto.click/api/bidipoqo/pending` with
+   `Authorization: Bearer <token>`, timeout 5s. response is
+   `{ok, events: [signed event json, ...]}`.
+4. for each event, atomic-write it to `~/hooks/spool/in/<id>.json`
+   (temp file then rename), then `POST /api/bidipoqo/claim {id}`
+   with the same auth. events with unsafe ids are skipped.
+5. scan `~/hooks/spool/out/` for result files whose id is not in
+   `~/hooks/state/wake-trigger/bridge-uploaded` (one id per line,
+   append-only) and `POST` each to `/api/bidipoqo/result
+   {id, result}` with the same auth, appending the id to
+   `bridge-uploaded` on success.
+
+failure behaviour: the bridge always exits 0 and never raises. total
+budget ~10s; any error fails silent (stderr only). the hook calls it
+as `python3 <repo>/bridge/bridge.py sync || true`, so a bridge
+failure can never break a poll. no secrets live in the script — the
+token comes only from the config file.
 
 ## job types
 
@@ -278,8 +312,11 @@ signing is the only place the private key is read.
   and stated plainly.
 - it does not encrypt the payload. signing is the protection, and
   secrecy was never the requirement.
-- it does not provide a broker. v1 is a spool file. a persistent
-  subscriber that writes to the spool is v2.
+- it does not provide a broker. v1 is a spool file. the bridge
+  (`bridge/bridge.py`) is a poller, not a persistent connection: it
+  pulls pending events from the hub api into the spool and pushes
+  results back, once per hook poll. a persistent subscriber that
+  writes to the spool is v2.
 - it does not wake tacitus by itself. the hook polling the spool every
   5 seconds is the final hop, and that is a muse runtime mechanism,
   not something a shell script can trigger directly.

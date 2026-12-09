@@ -1,6 +1,7 @@
 # tests
 
 run: `python3 tests/test-harness.py`
+run: `python3 tests/test-bridge.py`
 
 serves a test payload from a local http server and maps
 `test.casuconsulto.click` to 127.0.0.1 with curl `--resolve`, so the
