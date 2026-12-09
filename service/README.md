@@ -1,16 +1,24 @@
 # bidipoqo api — ec2 home
 
-the bidipoqo poc api, moved off vercel onto the ec2 box
-(`https://bidipoqo.casuconsulto.click`), because the hub hit vercel's
-hobby 12-function cap and oz decided there is no need to use vercel
-for this. the static page stays on the hub; only the api moved.
+the bidipoqo poc api, moved off vercel onto the ec2 box, mounted
+under `/bidipoqo` on the general-purpose api router
+(`https://api.casuconsulto.click/bidipoqo`), because the hub hit
+vercel's hobby 12-function cap and oz decided there is no need to
+use vercel for this. the submission page lives on
+`bidipoqo.casuconsulto.click` (served from the box by caddy, see
+`deploy-page.sh`) and still on the hub at
+`casuconsulto.click/bidipoqo/`; only the api moved.
 
 ## what it is
 
 a fastapi service (`app.py`, stdlib sqlite for storage, openssl cli
 for ed25519 signing — the same canonical signing the harness verifies)
 with the same 7 endpoints and semantics as the old hub vercel
-implementation (`api/bidipoqo/*`, since removed from the hub):
+implementation (`api/bidipoqo/*`, since removed from the hub).
+backend routes below; publicly they live under
+`https://api.casuconsulto.click/bidipoqo` (caddy strips the
+`/bidipoqo` prefix), so the public auth url is
+`.../bidipoqo/api/bidipoqo/auth` and health is `.../bidipoqo/health`:
 
 - `POST /api/bidipoqo/auth` — passcode → session cookie; `DELETE` logs out
 - `POST /api/bidipoqo/submit` — authed. signs a **freeform** event
@@ -22,16 +30,19 @@ implementation (`api/bidipoqo/*`, since removed from the hub):
 - `POST /api/bidipoqo/result` — bridge. push a worker result back
 - `GET /health` — smoke test
 
-payloads live at `https://bidipoqo.casuconsulto.click/api/bidipoqo/payload?id=...`.
-host is `bidipoqo.casuconsulto.click`, which passes the harness host check
-(ends with `.casuconsulto.click`). cors allows exactly one origin,
-`https://casuconsulto.click`, with credentials.
+payloads live at `https://api.casuconsulto.click/bidipoqo/api/bidipoqo/payload?id=...`.
+host is `api.casuconsulto.click`, which passes the harness host check
+(ends with `.casuconsulto.click`). cors allows two origins,
+`https://casuconsulto.click` (hub page) and
+`https://bidipoqo.casuconsulto.click` (submission page), with
+credentials. the session cookie path is `/bidipoqo`, so the browser
+sends it back on the public `/bidipoqo/*` requests.
 
 storage is sqlite (`data/bidipoqo.db`, ttl 3600 on payloads, events,
 and results, pruned on access) — upstash kv replaced by a local db.
 the vm bridge (`../bridge/bridge.py`) polls this base url instead of
 the hub; its `DEFAULT_BASE_URL` is
-`https://bidipoqo.casuconsulto.click`.
+`https://api.casuconsulto.click/bidipoqo`.
 
 ## config
 
@@ -46,7 +57,7 @@ systemd `EnvironmentFile`:
 - `BIDIPOQO_PUBLISHER_PRIVATE_KEY` — path to the ed25519 publisher pem
   (default `./publisher-private.pem`, mode 600)
 - `BIDIPOQO_PUBLIC_BASE` — public base for payload urls
-  (default `https://bidipoqo.casuconsulto.click`)
+  (default `https://api.casuconsulto.click/bidipoqo`)
 - `BIDIPOQO_DATA_DIR` — sqlite dir (default `./data`)
 - `BIDIPOQO_HOST` / `BIDIPOQO_PORT` — bind (default `127.0.0.1:8004`;
   caddy terminates tls on public `:443` and proxies to `:8004` — the
@@ -64,12 +75,21 @@ from the vm: `./deploy.sh` (full go-live) or `./deploy.sh --stage`
 before the `.env` secrets are in place). the script rsyncs the code,
 builds the venv, transfers the publisher key by scp only if it is not
 already on the box, writes `.env` from values read on the vm (never
-printed), installs the systemd unit, adds the caddy block for
-`bidipoqo.casuconsulto.click`, and smoke-tests `/health`. (443 was
-already open in the security group — the gigglebitch api serves on
-it — so no sg change is needed. the legacy `:8003` endpoint stays
-up until the new base is verified everywhere; its caddy block is
-left alone.)
+printed), installs the systemd unit, adds the `/bidipoqo` path to the
+`api.casuconsulto.click` caddy block and the file-server block for
+`bidipoqo.casuconsulto.click`, and smoke-tests `/bidipoqo/health`.
+(443 was already open in the security group — the gigglebitch api
+serves on it — so no sg change is needed. the legacy `:8003`
+endpoint stays up until the path-based base is verified in real
+use; its caddy block is left alone.)
+
+the submission page is deployed separately: `./deploy-page.sh`
+copies `bidipoqo/index.html` + the hub assets it references from the
+taskitus repo, patches the backlink + og:url for the subdomain, and
+rsyncs them to `/home/ubuntu/bidipoqo-page/`, where caddy serves them
+at the root of `bidipoqo.casuconsulto.click`. the hub page at
+`casuconsulto.click/bidipoqo/` is deployed with the hub
+(`deploy-hub.sh`); both pages use the same api base.
 
 it does not touch kinesys (`:8001`/`:8002`), gigglebitch api (`:8000`),
 caddy's other blocks, or dns.

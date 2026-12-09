@@ -2,7 +2,8 @@
 """wake-trigger bridge — vm-side poller between the hub api and the spool.
 
 the spool lives on this vm (~/hooks/spool/in|out) and the bidipoqo api
-runs on the ec2 box (https://bidipoqo.casuconsulto.click) — neither can
+runs on the ec2 box, mounted under /bidipoqo on the general-purpose
+api router (https://api.casuconsulto.click/bidipoqo) — neither can
 see the other's filesystem. this script is the bridge: it pulls signed
 events down from the api and pushes results back up, so the hook only
 ever has to poll local files.
@@ -36,7 +37,7 @@ import time
 import urllib.error
 import urllib.request
 
-DEFAULT_BASE_URL = "https://bidipoqo.casuconsulto.click"
+DEFAULT_BASE_URL = "https://api.casuconsulto.click/bidipoqo"
 CONFIG_PATH = "~/.config/bidipoqo/bridge.json"
 STATE_DIR = "~/hooks/state/wake-trigger"
 LOCK_FILE = "~/hooks/state/wake-trigger/bridge.lock"

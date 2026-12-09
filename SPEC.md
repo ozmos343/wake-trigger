@@ -206,7 +206,8 @@ manifest.
 ## bridge (ec2 api to vm)
 
 the spool lives on this vm (`~/hooks/spool/in|out`) and the bidipoqo
-api runs on the ec2 box (`https://bidipoqo.casuconsulto.click`) —
+api runs on the ec2 box, mounted under /bidipoqo on the
+general-purpose api router (`https://api.casuconsulto.click/bidipoqo`) —
 neither can see the other's filesystem. the bridge closes that gap: a
 vm-side poller (`bridge/bridge.py`, python3 stdlib only) that the hook
 runs best-effort at the top of every poll. the api used to run on
@@ -221,7 +222,7 @@ flow, one `sync` run:
    missing, unreadable, or token-less file is a clean no-op, exit 0.
 2. take a flock lock on `~/hooks/state/wake-trigger/bridge.lock`.
    if another sync is already running, skip, exit 0.
-3. `GET https://bidipoqo.casuconsulto.click/api/bidipoqo/pending`
+3. `GET https://api.casuconsulto.click/bidipoqo/api/bidipoqo/pending`
    with `Authorization: Bearer <token>`, timeout 5s. response is
    `{ok, events: [signed event json, ...]}`.
 4. for each event, atomic-write it to `~/hooks/spool/in/<id>.json`

@@ -3,7 +3,15 @@
 
 same 7 endpoints and semantics as the hub vercel implementation
 (api/bidipoqo/*, since removed from the hub), reimplemented in
-python/fastapi for the ec2 box (bidipoqo.casuconsulto.click:443).
+python/fastapi for the ec2 box. the api is mounted under /bidipoqo
+on the general-purpose api router, https://api.casuconsulto.click
+(dec 9, 2026 — oz: api.casuconsulto.click routes by what you ask
+for; the bidipoqo submission page lives on bidipoqo.casuconsulto.click
+instead). caddy strips the /bidipoqo prefix, so the public urls are
+https://api.casuconsulto.click/bidipoqo/api/bidipoqo/* and
+https://api.casuconsulto.click/bidipoqo/health. the backend routes
+below are unchanged; the first /bidipoqo is the router mount, the
+/api/bidipoqo is the app's own route prefix.
 upstash kv is replaced by a local sqlite db under the service dir.
 
   POST /api/bidipoqo/auth    — passcode -> session cookie; DELETE logs out
@@ -33,7 +41,7 @@ config (env, or /home/ubuntu/bidipoqo/.env via systemd EnvironmentFile):
   BIDIPOQO_PUBLISHER_PRIVATE_KEY — path to the ed25519 publisher pem
                                (default ./publisher-private.pem, mode 600)
   BIDIPOQO_PUBLIC_BASE       — public base url for payload urls
-                               (default https://bidipoqo.casuconsulto.click)
+                               (default https://api.casuconsulto.click/bidipoqo)
   BIDIPOQO_DATA_DIR          — sqlite dir (default ./data)
   BIDIPOQO_HOST / BIDIPOQO_PORT — bind (default 127.0.0.1:8004;
   caddy terminates tls on public :443 and proxies to :8004 — the
@@ -41,8 +49,12 @@ config (env, or /home/ubuntu/bidipoqo/.env via systemd EnvironmentFile):
 
 fails closed at startup: if the passcode hash (or fallback passcode),
 the bridge token, or the publisher key is missing/unreadable, it logs
-which are missing and exits non-zero. cors allows exactly one origin,
-https://casuconsulto.click, with credentials.
+which are missing and exits non-zero. cors allows two origins,
+https://casuconsulto.click (hub page) and
+https://bidipoqo.casuconsulto.click (submission page), with credentials.
+the session cookie path is /bidipoqo — it must be a prefix of the
+public request paths (/bidipoqo/api/bidipoqo/*), or the browser
+will not send the cookie back.
 """
 import base64
 import hashlib
@@ -66,9 +78,9 @@ MAX_BODY_BYTES = 256 * 1024
 SESSION_TTL_MS = 24 * 60 * 60 * 1000
 EVENT_TTL_SECONDS = 3600
 SESSION_COOKIE_NAME = "bidipoqo_session"
-SESSION_COOKIE_PATH = "/api/bidipoqo"
+SESSION_COOKIE_PATH = "/bidipoqo"
 ID_RE = re.compile(r"^bp-\d{8}-\d{6}-[0-9a-f]{6}$")
-ALLOWED_ORIGIN = "https://casuconsulto.click"
+ALLOWED_ORIGINS = ["https://casuconsulto.click", "https://bidipoqo.casuconsulto.click"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -77,7 +89,7 @@ def env(name, default=""):
 
 
 def public_base():
-    return env("BIDIPOQO_PUBLIC_BASE", "https://bidipoqo.casuconsulto.click").rstrip("/")
+    return env("BIDIPOQO_PUBLIC_BASE", "https://api.casuconsulto.click/bidipoqo").rstrip("/")
 
 
 def data_dir():
@@ -295,7 +307,7 @@ app = FastAPI(title="bidipoqo api", docs_url=None, redoc_url=None)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[ALLOWED_ORIGIN],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization"],
@@ -332,6 +344,13 @@ def valid_id(id_value):
 
 @app.get("/health")
 async def health():
+    return {"ok": True, "service": "bidipoqo"}
+
+
+@app.get("/")
+async def root():
+    # reachable publicly as /bidipoqo/ (caddy strips the prefix):
+    # a bare visit shows the service instead of a bare Not Found.
     return {"ok": True, "service": "bidipoqo"}
 
 

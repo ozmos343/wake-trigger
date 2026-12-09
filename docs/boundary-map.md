@@ -509,12 +509,15 @@ and the new information as declared inputs.
   teaching the bridge to skip non-`bp-` ids.
 - **api port:** the cloud browser could not reach
   `api.casuconsulto.click:8003`; oz's phone could. oz chose a
-  dedicated subdomain (Dec 9): the api now lives at
-  `https://bidipoqo.casuconsulto.click:443` (Caddy block live,
-  DNS CNAME added Dec 9, base URL flipped in the bridge,
-  connector, hub page, box .env, and docs). `:8003` stays up
-  until the new base is verified everywhere; its removal is a
-  separate step.
+  dedicated subdomain (Dec 9): the api lived at
+  `https://bidipoqo.casuconsulto.click:443` briefly, then oz
+  reframed it (Dec 9): `bidipoqo.casuconsulto.click` is the
+  submission page, and `api.casuconsulto.click` is the
+  general-purpose api router — the bidipoqo api now lives under
+  `/bidipoqo` on it (`https://api.casuconsulto.click/bidipoqo`,
+  caddy strips the prefix, page's api base is that plus
+  `/api/bidipoqo`). `:8003` stays up until the path base is
+  verified in real use; its removal is a separate step.
 - **worker-tools doc and multi-turn spec:** `docs/worker-tools.md`
   and `docs/multiturn-tool-calling.md` remain uncommitted; whether
   to commit them, and whether to fold the scratch-chat pattern

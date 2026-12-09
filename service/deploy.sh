@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Deploy the bidipoqo api to the EC2 box (bidipoqo.casuconsulto.click:443).
+# Deploy the bidipoqo api to the EC2 box (mounted under /bidipoqo on
+# api.casuconsulto.click:443, the general-purpose api router).
 # Run from the VM. Full go-live; for a code-only refresh without the
 # secrets present, use ./deploy.sh --stage (rsync + venv + unit install,
 # no start, no caddy/sg changes).
 #
 # Steps: rsync code -> venv + pip deps -> publisher key (scp, only if
 # not already on the box) -> .env (secrets are read from the VM, never
-# printed) -> systemd install/enable/restart -> caddy block for
-# bidipoqo.casuconsulto.click -> smoke test /health. (443 is already
+# printed) -> systemd install/enable/restart -> caddy: /bidipoqo path
+# in the api.casuconsulto.click block + file-server block for
+# bidipoqo.casuconsulto.click -> smoke test /bidipoqo/health. (443 is already
 # open in the security group — the gigglebitch api serves on it — so
 # no sg change is needed.)
 # Does NOT touch kinesys (:8001/:8002), gigglebitch api (:8000),
@@ -70,7 +72,7 @@ lines = [
     "# bidipoqo api secrets — mode 600, never in git. written by deploy.sh.",
     "BIDIPOQO_BRIDGE_TOKEN=%s" % bridge,
     "BIDIPOQO_PUBLISHER_PRIVATE_KEY=%s/publisher-private.pem" % remote,
-    "BIDIPOQO_PUBLIC_BASE=https://bidipoqo.casuconsulto.click",
+    "BIDIPOQO_PUBLIC_BASE=https://api.casuconsulto.click/bidipoqo",
 ]
 # passcode hash + ui secret come from the vercel project env; they are
 # supplied by the operator (as env vars to this script), never generated
@@ -99,18 +101,37 @@ sleep 3
 sudo systemctl status bidipoqo.service --no-pager | head -8
 REMOTE_EOF
 
-echo "== caddy: bidipoqo.casuconsulto.click -> 127.0.0.1:8004 =="
+echo "== caddy: /bidipoqo on api.casuconsulto.click + page on bidipoqo.casuconsulto.click =="
 ssh -i "$KEY" "$BOX" bash -s <<'REMOTE_EOF'
 set -euo pipefail
-if grep -q "bidipoqo.casuconsulto.click" /etc/caddy/Caddyfile; then
-  echo "caddy block already present"
-else
-  printf '\nbidipoqo.casuconsulto.click {\n\treverse_proxy 127.0.0.1:8004\n}\n' | sudo tee -a /etc/caddy/Caddyfile >/dev/null
-  sudo systemctl reload caddy
-  echo "caddy block added + reloaded"
-fi
+sudo python3 - <<'PYEOF'
+import re
+path = "/etc/caddy/Caddyfile"
+text = open(path).read()
+orig = text
+# 1. /bidipoqo path in the api router block (strip prefix -> :8004).
+if "handle_path /bidipoqo*" not in text:
+    text = text.replace(
+        "api.casuconsulto.click {\n\treverse_proxy 127.0.0.1:8000\n}",
+        "api.casuconsulto.click {\n\t# bidipoqo is mounted under /bidipoqo on the general-purpose\n\t# api router (Dec 9, 2026): strip the prefix and proxy to the\n\t# bidipoqo backend on :8004. everything else still goes to\n\t# the gigglebitch api on :8000.\n\thandle_path /bidipoqo* {\n\t\treverse_proxy 127.0.0.1:8004\n\t}\n\n\treverse_proxy 127.0.0.1:8000\n}",
+        1)
+# 2. subdomain serves the static submission page, not the api.
+if "bidipoqo-page" not in text:
+    text = re.sub(
+        r"bidipoqo\.casuconsulto\.click \{\n\treverse_proxy 127\.0\.0\.1:8004\n\}",
+        "bidipoqo.casuconsulto.click {\n\t# the submission page (Dec 9, 2026) — static files in\n\t# /home/ubuntu/bidipoqo-page. the api lives under /bidipoqo\n\t# on api.casuconsulto.click.\n\troot * /home/ubuntu/bidipoqo-page\n\tfile_server\n}",
+        text, count=1)
+if text != orig:
+    open(path, "w").write(text)
+    print("caddyfile updated")
+else:
+    print("caddyfile already in the new shape")
+PYEOF
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl reload caddy
+echo "caddy validated + reloaded"
 REMOTE_EOF
 
 echo "== smoke test =="
-curl -s https://bidipoqo.casuconsulto.click/health; echo
-echo "deploy done: https://bidipoqo.casuconsulto.click/health"
+curl -s https://api.casuconsulto.click/bidipoqo/health; echo
+echo "deploy done: https://api.casuconsulto.click/bidipoqo/health"

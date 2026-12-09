@@ -56,7 +56,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 
-BASE_URL = "https://bidipoqo.casuconsulto.click"
+BASE_URL = "https://api.casuconsulto.click/bidipoqo"
 HARNESS = os.path.expanduser("~/workspace/wake-trigger/harness/harness.py")
 SERVER = os.path.expanduser("~/workspace/custom-connectors/custom.bidipoqo/bin/payload_server.py")
 PAYLOAD_DIR = os.path.expanduser("~/hooks/payloads")
