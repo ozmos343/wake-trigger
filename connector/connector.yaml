@@ -1,0 +1,6 @@
+id: "custom.bidipoqo"
+title: "Bidipoqo"
+description: "Submit freeform jobs to the bidipoqo wake system as a direct local publisher (sign with the VM key, write to the spool) and read their results."
+include_in_prompt: true
+require_auth: false
+aliases: ["wake-trigger"]
