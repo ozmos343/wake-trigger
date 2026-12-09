@@ -1,0 +1,23 @@
+[Unit]
+Description=bidipoqo api — wake-trigger poc on the ec2 box
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/bidipoqo
+Environment=PYTHONUNBUFFERED=1
+# secrets live in /home/ubuntu/bidipoqo/.env (chmod 600, never in the
+# repo): BIDIPOQO_UI_PASSCODE_HASH, BIDIPOQO_UI_SECRET,
+# BIDIPOQO_BRIDGE_TOKEN. the publisher key is
+# /home/ubuntu/bidipoqo/publisher-private.pem (chmod 600). the "-"
+# prefix makes the file optional, but the service fails closed at
+# startup if a required secret is missing.
+EnvironmentFile=-/home/ubuntu/bidipoqo/.env
+ExecStart=/home/ubuntu/bidipoqo/venv/bin/uvicorn app:app --host 127.0.0.1 --port 8003
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
