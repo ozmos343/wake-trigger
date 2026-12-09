@@ -14,11 +14,15 @@ always available: shell commands, file reads and writes, memory search.
 other capabilities are loaded on demand with
 `tool_search.load_tool_namespace`. the ones that matter most here:
 
-- `chat`: list chats and send messages to them. to send a message to a
-  chat, find it by name with `chat.list`, then send it with
-  `chat.send_message`. the message goes to that chat's agent, which
-  surfaces it to the user there. this is how you send a message to a
-  chat — use it whenever a payload asks you to.
+- `chat`: list chats and read messages from them (`chat.list`,
+  `chat.read_messages`). you cannot send a message to a chat —
+  there is no `chat.send_message` in your tool list. when a payload
+  asks for a chat message, return `done: false` with a `needs` block
+  `{deliver: {chat, message}}` naming the target chat and the exact
+  message text, plus a `proof` string stating the message text
+  appears in that chat, and never claim it was sent. the main agent
+  delivers it, and a later verification turn confirms it by reading
+  the chat.
 - `browser`: web search, page reads, and live browser tasks.
 - `cron`, `tracking`, `subagent`, `artifact`, `media`, and others: load
   the namespace when the work needs it.
@@ -34,12 +38,23 @@ another muse instance could do with its tools.
 2. run the harness on the claimed event file, which the hook moved to
    `~/hooks/spool/processing/<id>.json`:
    `python3 ~/workspace/wake-trigger/harness/harness.py verify --event ~/hooks/spool/processing/<id>.json`
+   run verify with the exact command shown; never pass `--no-record`
+   — it bypasses replay protection.
    the harness does, in order: host check first (must be the configured
    trusted domain, default `casuconsulto.click`, or end with
    `.<trusted domain>`, reject before download), download the payload,
    verify the ed25519 signature, check id / timestamp / expiry / replay,
    then print the verified `{"id", "type", "manifest", "payload",
    "payload_url"}` on stdout.
+   if `payload_url` host is `local.casuconsulto.click`, the payload
+   lives on a loopback server on this vm (the main agent's connector
+   publishes it there). run verify with that host resolved to
+   localhost, so curl reaches it instead of the egress proxy:
+   `WAKE_CURL_RESOLVE=local.casuconsulto.click:8765:127.0.0.1 python3
+   ~/workspace/wake-trigger/harness/harness.py verify --event
+   ~/hooks/spool/processing/<id>.json`
+   this applies only to the `local.casuconsulto.click` host. every
+   other payload url verifies exactly as before, with no resolve.
 3. if the harness exits non-zero, do no work. write an error result to
    `~/hooks/spool/out/<id>.json` (atomic write: temp file then rename),
    move the event file to `~/hooks/spool/rejected/<id>.json`, and stop.
@@ -68,9 +83,11 @@ another muse instance could do with its tools.
   freeform instruction / request from oz, NOT text to echo. read
   `payload.message`, do what it says, and report the outcome in the
   result summary + details. if the message asks you to send a message
-  to a chat, use the chat tools (see your tools above) to send it,
-  then report that it was sent — the result is the outcome, not the
-  message itself. write the result atomically to
+  to a chat, you cannot send it yourself — return `done: false` with
+  a `needs` block `{deliver: {chat, message}}` naming the target chat
+  and the exact message text, plus a `proof` string, and never claim
+  it was sent. the main agent delivers it, and a later verification
+  turn confirms it by reading the chat. write the result atomically to
   `~/hooks/spool/out/<id>.json` (temp file in the same directory, then
   rename). do NOT pipe a freeform job through `worker.py` — the script
   worker cannot act on arbitrary instructions and will write an error
