@@ -9,7 +9,7 @@ here weakens the host check.
 
 covers:
 
-- test-echo happy path: sign, verify, payload returned
+- freeform happy path: sign, verify, payload returned
 - rejection: host `casuconsulto.click.evil.com`, `example.com`,
   `evilcasuconsulto.click` (no dot) — all rejected before download
 - rejection: tampered manifest (bad signature)
@@ -20,6 +20,9 @@ covers:
 - sign cli end to end: sign writes an event file, verify accepts it
 - hook script: dry run stays silent and keeps the file, live run wakes
   and claims the file to processing/, empty spool stays silent
+- worker: freeform through the script worker writes an error result
+  (agent worker only), deploy-wordspace dry run validates without
+  deploying
 
 all state is in temp dirs. the real `~/hooks/spool/` and
 `~/hooks/state/` are not touched by these tests.

@@ -5,7 +5,7 @@ python3 stdlib only. ed25519 sign/verify shells out to openssl.
 curl downloads the payload. no pip installs, no cryptography module.
 
 usage:
-  harness.py sign --type test-echo --manifest manifest.json \
+  harness.py sign --type freeform --manifest manifest.json \
     --payload-url https://test.casuconsulto.click/payload/<id>.json
   harness.py verify --event ~/hooks/spool/in/<id>.json
 
@@ -32,7 +32,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
-JOB_TYPES = {"test-echo", "deploy-wordspace"}
+JOB_TYPES = {"freeform", "deploy-wordspace"}
 DEFAULT_TRUSTED_DOMAIN = "casuconsulto.click"
 TRUSTED_DOMAIN_ENV = "WAKE_TRUSTED_DOMAIN"
 TRUSTED_DOMAIN_CONFIG = "~/.config/wake-trigger/config.json"
@@ -392,7 +392,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_sign = sub.add_parser("sign", help="sign an event and write it to the spool")
-    p_sign.add_argument("--type", required=True, help="job type, e.g. test-echo")
+    p_sign.add_argument("--type", required=True, help="job type, e.g. freeform")
     p_sign.add_argument("--manifest", required=True, help="path to manifest json, or inline json")
     p_sign.add_argument("--payload-url", required=True)
     p_sign.add_argument("--id", default=None)

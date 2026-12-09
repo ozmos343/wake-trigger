@@ -19,7 +19,7 @@ design is in `SPEC.md`. this readme is the how-to.
   id / timestamp / expiry / replay, and hands back the verified
   payload + manifest. the worker then does the work however it
   decides.
-- job types are a closed set: `test-echo` and `deploy-wordspace`.
+- job types are a closed set: `freeform` and `deploy-wordspace`.
   unknown types are rejected.
 
 ## layout
@@ -94,10 +94,10 @@ host the payload json somewhere on the configured trusted domain
 (default `*.casuconsulto.click`) first. then:
 
 ```sh
-# test-echo, payload at https://test.casuconsulto.click/payload/<id>.json
+# freeform, payload at https://test.casuconsulto.click/payload/<id>.json
 python3 harness/harness.py sign \
-  --type test-echo \
-  --manifest examples/test-echo-manifest.json \
+  --type freeform \
+  --manifest examples/freeform-manifest.json \
   --payload-url https://test.casuconsulto.click/payload/<id>.json \
   --private-key keys/publisher-private.pem
 ```
@@ -138,8 +138,10 @@ runs after harness verification.
 
 ## job types
 
-- `test-echo`: payload `{"message": "..."}`. worker echoes the message
-  back in the result. harmless, for end-to-end testing.
+- `freeform`: payload `{"message": "..."}`. the message is a freeform
+  instruction from oz, not text to echo. the agent worker reads it,
+  does what it says, and reports the outcome in the result. the script
+  worker cannot run freeform jobs — it writes an error result instead.
 - `deploy-wordspace`: worker runs
   `~/workspace/etymology-explorer/build/deploy-wordspace.sh`
   (with the export path from the payload if given, otherwise no

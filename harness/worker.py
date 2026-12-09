@@ -5,6 +5,10 @@ takes the verified json printed by `harness.py verify` (stdin or a
 file), does the work for the job type, and writes the result atomically
 to ~/hooks/spool/out/<id>.json.
 
+freeform jobs are the exception: the payload is an arbitrary
+instruction for the agent worker, so this script cannot run them — it
+writes an error result explaining that instead. see hooks/PROMPT.md.
+
 this is the part the hook worker runs after harness verification. it
 is a plain script so the job path is testable without an agent turn.
 
@@ -57,12 +61,19 @@ def result(job_id, job_type, started, status, summary, details, extra_outputs):
     }
 
 
-def run_test_echo(verified, dry_run):
+def run_freeform(verified, dry_run):
+    """safety net only. a freeform payload is an arbitrary instruction
+    for the agent worker — this script cannot act on it, so it must
+    never run a freeform job. the agent worker (hooks/PROMPT.md) does
+    the work; this branch just explains that in the result file."""
     payload = verified.get("payload") or {}
     message = payload.get("message", "")
-    if dry_run:
-        return "ok", "dry run: would echo: %s" % message, {"message": message, "dry_run": True}
-    return "ok", "echoed: %s" % message, {"message": message}
+    summary = ("freeform jobs must be run by the agent worker, not the "
+               "script worker — see hooks/PROMPT.md")
+    details = {"message": message,
+               "reason": "freeform payload is an arbitrary instruction, "
+                         "not text to echo; only the agent worker can act on it"}
+    return "error", summary, details
 
 
 def deploy_command(payload):
@@ -122,8 +133,8 @@ def main():
     started = now_utc()
     out_path = os.path.join(out_dir, job_id + ".json")
     try:
-        if job_type == "test-echo":
-            status, summary, details = run_test_echo(verified, args.dry_run)
+        if job_type == "freeform":
+            status, summary, details = run_freeform(verified, args.dry_run)
             extra = []
         elif job_type == "deploy-wordspace":
             status, summary, details = run_deploy_wordspace(verified, args.dry_run)

@@ -96,7 +96,7 @@ def main():
         # payload server: serve tmp/www on a free port
         www = os.path.join(tmp, "www", "payload")
         os.makedirs(www)
-        with open(os.path.join(www, "test-echo.json"), "w") as f:
+        with open(os.path.join(www, "freeform.json"), "w") as f:
             json.dump({"message": "hello from the wake-trigger test payload"}, f)
         with open(os.path.join(www, "deploy-wordspace.json"), "w") as f:
             json.dump({"export_path": None}, f)
@@ -107,12 +107,12 @@ def main():
         t = threading.Thread(target=httpd.serve_forever, daemon=True)
         t.start()
         os.environ["WAKE_CURL_RESOLVE"] = "test.casuconsulto.click:%d:127.0.0.1" % port
-        payload_url = "http://test.casuconsulto.click:%d/payload/test-echo.json" % port
+        payload_url = "http://test.casuconsulto.click:%d/payload/freeform.json" % port
         manifest = {"inputs": [payload_url], "outputs": ["~/hooks/spool/out/x.json"]}
         state = os.path.join(tmp, "state")
 
-        # 1. happy path: test-echo verifies, payload returned
-        ev = make_event("wt-test-001", "test-echo", payload_url, manifest)
+        # 1. happy path: freeform verifies, payload returned
+        ev = make_event("wt-test-001", "freeform", payload_url, manifest)
         r = verify_event(ev, state, record=True)
         ok = r.returncode == 0
         payload = None
@@ -121,33 +121,33 @@ def main():
                 payload = json.loads(r.stdout)["payload"]
             except Exception:
                 ok = False
-        check("test-echo happy path verifies", ok, r.stderr.strip())
-        check("test-echo payload message returned",
+        check("freeform happy path verifies", ok, r.stderr.strip())
+        check("freeform payload message returned",
               payload and payload.get("message") == "hello from the wake-trigger test payload")
 
         # 2a. host: casuconsulto.click.evil.com must reject before download
-        ev_bad = make_event("wt-test-002", "test-echo",
-                            "https://casuconsulto.click.evil.com/payload/test-echo.json", manifest)
+        ev_bad = make_event("wt-test-002", "freeform",
+                            "https://casuconsulto.click.evil.com/payload/freeform.json", manifest)
         r = verify_event(ev_bad, state, record=False)
         check("reject host casuconsulto.click.evil.com",
               r.returncode != 0 and "untrusted host" in r.stderr, r.stderr.strip())
 
         # 2b. host: example.com must reject
-        ev_bad = make_event("wt-test-003", "test-echo",
+        ev_bad = make_event("wt-test-003", "freeform",
                             "https://example.com/payload.json", manifest)
         r = verify_event(ev_bad, state, record=False)
         check("reject host example.com",
               r.returncode != 0 and "untrusted host" in r.stderr, r.stderr.strip())
 
         # 2c. host: evilcasuconsulto.click (no dot) must reject
-        ev_bad = make_event("wt-test-004", "test-echo",
+        ev_bad = make_event("wt-test-004", "freeform",
                             "https://evilcasuconsulto.click/payload.json", manifest)
         r = verify_event(ev_bad, state, record=False)
         check("reject host evilcasuconsulto.click",
               r.returncode != 0 and "untrusted host" in r.stderr, r.stderr.strip())
 
         # 3. bad signature: tamper manifest after signing
-        ev = make_event("wt-test-005", "test-echo", payload_url, manifest)
+        ev = make_event("wt-test-005", "freeform", payload_url, manifest)
         ev["manifest"] = {"inputs": ["https://evil.example/"], "outputs": []}
         r = verify_event(ev, state, record=False)
         check("reject tampered manifest (bad signature)",
@@ -155,14 +155,14 @@ def main():
 
         # 4. expired event
         past = now() - timedelta(seconds=7200)
-        ev = make_event("wt-test-006", "test-echo", payload_url, manifest,
+        ev = make_event("wt-test-006", "freeform", payload_url, manifest,
                         ts=past, exp=past + timedelta(seconds=3600))
         r = verify_event(ev, state, record=False)
         check("reject expired event",
               r.returncode != 0 and "expired" in r.stderr, r.stderr.strip())
 
         # 5. replay: same id twice, second must fail
-        ev = make_event("wt-test-007", "test-echo", payload_url, manifest)
+        ev = make_event("wt-test-007", "freeform", payload_url, manifest)
         r1 = verify_event(ev, state, record=True)
         r2 = verify_event(ev, state, record=True)
         check("replay: first use ok", r1.returncode == 0, r1.stderr.strip())
@@ -177,7 +177,7 @@ def main():
 
         # 7. timestamp too far in the future
         future = now() + timedelta(days=1)
-        ev = make_event("wt-test-009", "test-echo", payload_url, manifest,
+        ev = make_event("wt-test-009", "freeform", payload_url, manifest,
                         ts=future, exp=future + timedelta(seconds=3600))
         r = verify_event(ev, state, record=False)
         check("reject timestamp too far in future",
@@ -190,7 +190,7 @@ def main():
         with open(manifest_path, "w") as f:
             json.dump(manifest, f)
         r = subprocess.run(
-            [sys.executable, HARNESS, "sign", "--type", "test-echo",
+            [sys.executable, HARNESS, "sign", "--type", "freeform",
              "--manifest", manifest_path, "--payload-url", payload_url,
              "--id", "wt-test-010", "--private-key", PRIV, "--out-dir", out_dir],
             capture_output=True, text=True, env=os.environ.copy())
@@ -206,7 +206,7 @@ def main():
         home = os.path.join(tmp, "home")
         for d in ("hooks/spool/in", "hooks/spool/processing", "hooks/spool/out"):
             os.makedirs(os.path.join(home, d))
-        ev = make_event("wt-test-011", "test-echo", payload_url, manifest)
+        ev = make_event("wt-test-011", "freeform", payload_url, manifest)
         with open(os.path.join(home, "hooks/spool/in/wt-test-011.json"), "w") as f:
             json.dump(ev, f)
         env = os.environ.copy()
@@ -230,11 +230,13 @@ def main():
         check("hook with empty spool stays silent",
               '"decision":"silent"' in r.stdout, r.stdout.strip())
 
-        # 10. worker: test-echo end to end (verify -> worker -> result file)
+        # 10. worker: freeform must NOT run through the script worker.
+        # the script writes an error result explaining freeform jobs
+        # belong to the agent worker (hooks/PROMPT.md) — safety net only.
         out_dir = os.path.join(tmp, "out")
-        ev = make_event("wt-test-012", "test-echo", payload_url, manifest)
+        ev = make_event("wt-test-012", "freeform", payload_url, manifest)
         r = verify_event(ev, state, record=True)
-        check("worker e2e: verify ok", r.returncode == 0, r.stderr.strip())
+        check("worker freeform: verify ok", r.returncode == 0, r.stderr.strip())
         if r.returncode == 0:
             verified_path = os.path.join(tmp, "verified-012.json")
             with open(verified_path, "w") as f:
@@ -248,9 +250,10 @@ def main():
             if os.path.exists(result_path):
                 with open(result_path) as f:
                     res = json.load(f)
-            check("worker e2e: result file written, status ok, echoed",
-                  r2.returncode == 0 and res is not None and res.get("status") == "ok"
-                  and res.get("summary") == "echoed: hello from the wake-trigger test payload",
+            check("worker freeform: error result, agent worker required",
+                  r2.returncode != 0 and res is not None and res.get("status") == "error"
+                  and "agent worker" in res.get("summary", "")
+                  and res.get("details", {}).get("message") == "hello from the wake-trigger test payload",
                   r2.stdout.strip() + r2.stderr.strip())
 
         # 11. worker: deploy-wordspace dry run (validation + extraction, no live deploy)
@@ -315,9 +318,9 @@ def main():
             # app.example.test payload verifies, casuconsulto.click fails
             os.environ["WAKE_TRUSTED_DOMAIN"] = "example.test"
             os.environ["WAKE_CURL_RESOLVE"] = "app.example.test:%d:127.0.0.1" % port
-            custom_url = "http://app.example.test:%d/payload/test-echo.json" % port
+            custom_url = "http://app.example.test:%d/payload/freeform.json" % port
             custom_manifest = {"inputs": [custom_url], "outputs": ["~/hooks/spool/out/x.json"]}
-            ev = make_event("wt-test-014", "test-echo", custom_url, custom_manifest)
+            ev = make_event("wt-test-014", "freeform", custom_url, custom_manifest)
             r = verify_event(ev, state, record=True)
             ok = r.returncode == 0
             if ok:
@@ -326,7 +329,7 @@ def main():
                 except Exception:
                     ok = False
             check("trusted domain: custom domain verifies", ok, r.stderr.strip())
-            ev = make_event("wt-test-015", "test-echo", payload_url, manifest)
+            ev = make_event("wt-test-015", "freeform", payload_url, manifest)
             r = verify_event(ev, state, record=False)
             check("trusted domain: default domain fails under custom config",
                   r.returncode != 0 and "untrusted host" in r.stderr, r.stderr.strip())
@@ -336,14 +339,14 @@ def main():
                 ("wt-test-017", "https://example.test.evil.com/payload.json"),
                 ("wt-test-018", "https://badexample.test/payload.json"),
             ):
-                ev = make_event(bad_id, "test-echo", bad_url, custom_manifest)
+                ev = make_event(bad_id, "freeform", bad_url, custom_manifest)
                 r = verify_event(ev, state, record=False)
                 check("trusted domain: reject lookalike %s" % bad_url.split("/")[2],
                       r.returncode != 0 and "untrusted host" in r.stderr, r.stderr.strip())
             # default restored: casuconsulto.click verifies again
             os.environ.pop("WAKE_TRUSTED_DOMAIN", None)
             os.environ["WAKE_CURL_RESOLVE"] = old_resolve
-            ev = make_event("wt-test-019", "test-echo", payload_url, manifest)
+            ev = make_event("wt-test-019", "freeform", payload_url, manifest)
             r = verify_event(ev, state, record=True)
             check("trusted domain: default restored, casuconsulto.click verifies",
                   r.returncode == 0, r.stderr.strip())

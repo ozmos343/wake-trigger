@@ -38,7 +38,7 @@ around making that poll cheap, fast, and trustworthy.
 ```json
 {
   "id": "wt-20261208-0001",
-  "type": "test-echo",
+  "type": "freeform",
   "timestamp": "2026-12-08T03:50:00Z",
   "expires_at": "2026-12-08T04:50:00Z",
   "manifest": {
@@ -168,11 +168,11 @@ result shape (`~/hooks/spool/out/<id>.json`):
 ```json
 {
   "id": "wt-20261208-0001",
-  "type": "test-echo",
+  "type": "freeform",
   "status": "ok",
   "started_at": "2026-12-08T03:50:05Z",
   "finished_at": "2026-12-08T03:50:06Z",
-  "summary": "echoed: hello",
+  "summary": "done: replied with a one-sentence hello",
   "details": {},
   "extra_outputs": []
 }
@@ -206,9 +206,13 @@ manifest.
 closed set. adding a type is a reviewed change to this spec and to the
 harness allowlist, not something a payload can do.
 
-- `test-echo`: harmless. payload is `{"message": "..."}`. the worker
-  echoes the message back in the result summary and writes nothing
-  else. used for end-to-end testing.
+- `freeform`: payload is `{"message": "..."}`. the message is a
+  freeform instruction / request from oz, NOT text to echo. the agent
+  worker reads it, does what it says, and reports the outcome in the
+  result summary + details. the script worker (`harness/worker.py`)
+  cannot act on arbitrary instructions, so it writes an error result
+  for freeform jobs explaining they must be run by the agent worker.
+  used for ad-hoc work and end-to-end testing.
 - `deploy-wordspace`: deploy the wordspace site. the worker, after
   harness verification, runs
   `~/workspace/etymology-explorer/build/deploy-wordspace.sh`
@@ -243,7 +247,7 @@ signing is the only place the private key is read.
 
 ## testing
 
-- test-echo end to end: sign an event, drop it in `spool/in/`, run the
+- freeform end to end: sign an event, drop it in `spool/in/`, run the
   harness verify path, confirm the reply appears in `spool/out/<id>.json`
   with status ok.
 - rejection paths, each must fail cleanly with an error and no work:
