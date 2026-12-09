@@ -9,7 +9,9 @@ upstash kv is replaced by a local sqlite db under the service dir.
   POST /api/bidipoqo/auth    — passcode -> session cookie; DELETE logs out
   POST /api/bidipoqo/submit  — authed. sign a freeform event, queue it
   GET  /api/bidipoqo/payload?id=bp-... — public. the stored payload json
-  GET  /api/bidipoqo/status?id=bp-...  — authed. pending | ok | error
+  GET  /api/bidipoqo/status?id=bp-...  — authed. pending | ok | needs | error
+       ("needs" = a turn returned status ok but details.done false —
+       the chain is still running, not finished)
   GET  /api/bidipoqo/pending — bridge. unclaimed signed events
   POST /api/bidipoqo/claim   — bridge. claim an event id
   POST /api/bidipoqo/result  — bridge. push a worker result back
@@ -435,7 +437,19 @@ async def status(request: Request):
         result = json.loads(raw)
     except Exception:
         result = {"raw": raw}
-    status_value = "error" if isinstance(result, dict) and result.get("status") == "error" else "ok"
+    if isinstance(result, dict) and result.get("status") == "error":
+        status_value = "error"
+    elif (
+        isinstance(result, dict)
+        and result.get("status") == "ok"
+        and isinstance(result.get("details"), dict)
+        and result["details"].get("done") is False
+    ):
+        # chain-aware: a turn that returned ok but done:false is a needs
+        # turn — the chain is still running, not finished.
+        status_value = "needs"
+    else:
+        status_value = "ok"
     return ok({"id": event_id, "status": status_value, "result": result})
 
 
