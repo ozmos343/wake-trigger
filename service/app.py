@@ -3,7 +3,7 @@
 
 same 7 endpoints and semantics as the hub vercel implementation
 (api/bidipoqo/*, since removed from the hub), reimplemented in
-python/fastapi for the ec2 box (api.casuconsulto.click:8003).
+python/fastapi for the ec2 box (bidipoqo.casuconsulto.click:443).
 upstash kv is replaced by a local sqlite db under the service dir.
 
   POST /api/bidipoqo/auth    — passcode -> session cookie; DELETE logs out
@@ -33,10 +33,10 @@ config (env, or /home/ubuntu/bidipoqo/.env via systemd EnvironmentFile):
   BIDIPOQO_PUBLISHER_PRIVATE_KEY — path to the ed25519 publisher pem
                                (default ./publisher-private.pem, mode 600)
   BIDIPOQO_PUBLIC_BASE       — public base url for payload urls
-                               (default https://api.casuconsulto.click:8003)
+                               (default https://bidipoqo.casuconsulto.click)
   BIDIPOQO_DATA_DIR          — sqlite dir (default ./data)
   BIDIPOQO_HOST / BIDIPOQO_PORT — bind (default 127.0.0.1:8004;
-  caddy terminates tls on public :8003 and proxies to :8004 — the
+  caddy terminates tls on public :443 and proxies to :8004 — the
   two ports must differ, see bidipoqo.service)
 
 fails closed at startup: if the passcode hash (or fallback passcode),
@@ -77,7 +77,7 @@ def env(name, default=""):
 
 
 def public_base():
-    return env("BIDIPOQO_PUBLIC_BASE", "https://api.casuconsulto.click:8003").rstrip("/")
+    return env("BIDIPOQO_PUBLIC_BASE", "https://bidipoqo.casuconsulto.click").rstrip("/")
 
 
 def data_dir():

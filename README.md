@@ -170,7 +170,7 @@ runs after harness verification.
 ## bridge (ec2 api to vm)
 
 the spool lives on this vm and the bidipoqo api runs on the ec2 box
-(`https://api.casuconsulto.click:8003`), so the web form's events
+(`https://bidipoqo.casuconsulto.click`), so the web form's events
 cannot land in `~/hooks/spool/in/` directly. the bridge closes the
 gap: `bridge/bridge.py sync`, run best-effort by the hook at the top
 of every poll, before the spool check. the api used to run on vercel
@@ -182,7 +182,7 @@ for the service itself.
 - token: `~/.config/bidipoqo/bridge.json`, mode 600,
   `{"token": "..."}` — written when the service was set up. missing
   or unreadable means a clean no-op, exit 0. no secrets in the script.
-- pull: `GET https://api.casuconsulto.click:8003/api/bidipoqo/pending`
+- pull: `GET https://bidipoqo.casuconsulto.click/api/bidipoqo/pending`
   (`Authorization: Bearer <token>`) returns
   `{ok, events: [...]}`; each event is atomic-written to
   `~/hooks/spool/in/<id>.json`, then `POST /api/bidipoqo/claim {id}`.

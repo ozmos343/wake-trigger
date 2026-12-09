@@ -15,7 +15,7 @@ Environment=PYTHONUNBUFFERED=1
 # prefix makes the file optional, but the service fails closed at
 # startup if a required secret is missing.
 EnvironmentFile=-/home/ubuntu/bidipoqo/.env
-# the service binds 127.0.0.1:8004; caddy terminates tls on :8003 and
+# the service binds 127.0.0.1:8004; caddy terminates tls on :443 and
 # proxies to it. the two ports must differ — pointing caddy at its own
 # listener port makes it proxy plaintext http back into its own tls
 # listener, which answers 400 "client sent an http request to an

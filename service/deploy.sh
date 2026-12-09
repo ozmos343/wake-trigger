@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Deploy the bidipoqo api to the EC2 box (api.casuconsulto.click:8003).
+# Deploy the bidipoqo api to the EC2 box (bidipoqo.casuconsulto.click:443).
 # Run from the VM. Full go-live; for a code-only refresh without the
 # secrets present, use ./deploy.sh --stage (rsync + venv + unit install,
 # no start, no caddy/sg changes).
 #
 # Steps: rsync code -> venv + pip deps -> publisher key (scp, only if
 # not already on the box) -> .env (secrets are read from the VM, never
-# printed) -> systemd install/enable/restart -> caddy block for :8003
-# -> open 8003 in the security group -> smoke test /health.
+# printed) -> systemd install/enable/restart -> caddy block for
+# bidipoqo.casuconsulto.click -> smoke test /health. (443 is already
+# open in the security group — the gigglebitch api serves on it — so
+# no sg change is needed.)
 # Does NOT touch kinesys (:8001/:8002), gigglebitch api (:8000),
 # Caddy's other blocks, or DNS.
 set -euo pipefail
@@ -68,7 +70,7 @@ lines = [
     "# bidipoqo api secrets — mode 600, never in git. written by deploy.sh.",
     "BIDIPOQO_BRIDGE_TOKEN=%s" % bridge,
     "BIDIPOQO_PUBLISHER_PRIVATE_KEY=%s/publisher-private.pem" % remote,
-    "BIDIPOQO_PUBLIC_BASE=https://api.casuconsulto.click:8003",
+    "BIDIPOQO_PUBLIC_BASE=https://bidipoqo.casuconsulto.click",
 ]
 # passcode hash + ui secret come from the vercel project env; they are
 # supplied by the operator (as env vars to this script), never generated
@@ -97,29 +99,18 @@ sleep 3
 sudo systemctl status bidipoqo.service --no-pager | head -8
 REMOTE_EOF
 
-echo "== caddy: api.casuconsulto.click:8003 -> 127.0.0.1:8003 =="
+echo "== caddy: bidipoqo.casuconsulto.click -> 127.0.0.1:8004 =="
 ssh -i "$KEY" "$BOX" bash -s <<'REMOTE_EOF'
 set -euo pipefail
-if grep -q "api.casuconsulto.click:8003" /etc/caddy/Caddyfile; then
+if grep -q "bidipoqo.casuconsulto.click" /etc/caddy/Caddyfile; then
   echo "caddy block already present"
 else
-  printf '\nhttps://api.casuconsulto.click:8003 {\n\treverse_proxy 127.0.0.1:8004\n}\n' | sudo tee -a /etc/caddy/Caddyfile >/dev/null
+  printf '\nbidipoqo.casuconsulto.click {\n\treverse_proxy 127.0.0.1:8004\n}\n' | sudo tee -a /etc/caddy/Caddyfile >/dev/null
   sudo systemctl reload caddy
   echo "caddy block added + reloaded"
 fi
 REMOTE_EOF
 
-echo "== security group: open 8003 =="
-if $AWSCLI ec2 describe-security-groups --group-ids "$SG" \
-    --query "SecurityGroups[0].IpPermissions[?FromPort==\`8003\`]" \
-    --output text | grep -q 8003; then
-  echo "8003 already open"
-else
-  $AWSCLI ec2 authorize-security-group-ingress --group-id "$SG" \
-    --protocol tcp --port 8003 --cidr 0.0.0.0/0
-  echo "8003 opened"
-fi
-
 echo "== smoke test =="
-curl -s https://api.casuconsulto.click:8003/health; echo
-echo "deploy done: https://api.casuconsulto.click:8003/health"
+curl -s https://bidipoqo.casuconsulto.click/health; echo
+echo "deploy done: https://bidipoqo.casuconsulto.click/health"
