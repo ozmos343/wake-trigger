@@ -23,10 +23,43 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
-DEPLOY_SCRIPT = os.path.expanduser(
-    "~/workspace/etymology-explorer/build/deploy-wordspace.sh")
-DEPLOY_DIR = os.path.expanduser("~/workspace/vercel-apps/wordspace")
-SITE = "https://wordspace.casuconsulto.click"
+CONFIG_FILE = "~/.config/wake-trigger/config.json"
+
+
+def config_value(env_name, file_key, default):
+    """priority: env var, then the config file, then default.
+
+    same shape as harness.trusted_domain(): the config file is
+    ~/.config/wake-trigger/config.json, e.g.
+    {"deploy_script": "~/wordspace/deploy.sh"}. a bad or missing config
+    file just falls through to the default.
+    """
+    env_val = os.environ.get(env_name, "")
+    if env_val:
+        return env_val
+    try:
+        path = os.path.expanduser(CONFIG_FILE)
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if isinstance(cfg, dict):
+                file_val = cfg.get(file_key, "")
+                if file_val:
+                    return file_val
+    except Exception:
+        pass
+    return default
+
+
+DEPLOY_SCRIPT = os.path.expanduser(config_value(
+    "WAKE_DEPLOY_SCRIPT", "deploy_script",
+    "~/workspace/etymology-explorer/build/deploy-wordspace.sh"))
+DEPLOY_DIR = os.path.expanduser(config_value(
+    "WAKE_DEPLOY_DIR", "deploy_dir",
+    "~/workspace/vercel-apps/wordspace"))
+SITE = config_value(
+    "WAKE_SITE_URL", "site_url",
+    "https://wordspace.casuconsulto.click")
 DEPLOY_FILES = ["index.html", "apple-touch-icon.png", "og-image.png",
                 "icon-192.png", "icon-512.png", "manifest.webmanifest", "sw.js"]
 

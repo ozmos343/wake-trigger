@@ -285,6 +285,39 @@ def main():
                   and "deploy-wordspace.sh" in res.get("summary", ""),
                   r2.stdout.strip() + r2.stderr.strip())
 
+        # 11b. worker: deploy script/dir/site are configurable via env
+        # (WAKE_DEPLOY_SCRIPT / WAKE_DEPLOY_DIR / WAKE_SITE_URL, else the
+        # same config file as the trusted domain, else the defaults).
+        # a dry run with override paths reports those paths, not the defaults.
+        cfg_verified = {"id": "wt-test-013b", "type": "deploy-wordspace",
+                        "payload": {}}
+        cfg_verified_path = os.path.join(tmp, "verified-013b.json")
+        with open(cfg_verified_path, "w") as f:
+            json.dump(cfg_verified, f)
+        cfg_env = os.environ.copy()
+        cfg_env["WAKE_DEPLOY_SCRIPT"] = "/nonexistent/deploy-test.sh"
+        cfg_env["WAKE_DEPLOY_DIR"] = "/nonexistent/deploy-dir"
+        cfg_env["WAKE_SITE_URL"] = "https://example.test"
+        r3 = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "harness", "worker.py"),
+             "--verified-json", cfg_verified_path, "--out-dir", out_dir,
+             "--dry-run"],
+            capture_output=True, text=True, env=cfg_env)
+        cfg_result_path = os.path.join(out_dir, "wt-test-013b.json")
+        cfg_res = None
+        if os.path.exists(cfg_result_path):
+            with open(cfg_result_path) as f:
+                cfg_res = json.load(f)
+        cfg_checks = (cfg_res or {}).get("details", {}).get("checks", {})
+        check("worker deploy config: env overrides script, dir, site",
+              r3.returncode == 0 and cfg_res is not None
+              and (cfg_res.get("details", {}).get("command") or [None])[0]
+              == "/nonexistent/deploy-test.sh"
+              and cfg_checks.get("script_exists") is False
+              and all(v is False
+                      for v in cfg_checks.get("deploy_dir_files", {}).values()),
+              r3.stdout.strip() + r3.stderr.strip())
+
         # 12. trusted domain is configurable: env var overrides the default
         old_resolve = os.environ.get("WAKE_CURL_RESOLVE")
         old_domain = os.environ.get("WAKE_TRUSTED_DOMAIN")

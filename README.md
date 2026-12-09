@@ -89,6 +89,23 @@ and trailing dots stripped. `https://Example.COM./` becomes
 the examples in this repo use the default domain. if you change the
 domain, point your payload urls at your own domain instead.
 
+## worker deploy paths
+
+the `deploy-wordspace` worker (`harness/worker.py`) runs a deploy
+script against a deploy dir and reports the live site url. all three
+are user config vars, same priority as the trusted domain — env var,
+then `~/.config/wake-trigger/config.json`, then default:
+
+| variable | config file key | default |
+|---|---|---|
+| `WAKE_DEPLOY_SCRIPT` | `deploy_script` | `~/workspace/etymology-explorer/build/deploy-wordspace.sh` |
+| `WAKE_DEPLOY_DIR` | `deploy_dir` | `~/workspace/vercel-apps/wordspace` |
+| `WAKE_SITE_URL` | `site_url` | `https://wordspace.casuconsulto.click` |
+
+a fork points these at its own deploy script, site dir, and site url;
+with nothing set the worker deploys wordspace exactly as it does
+today.
+
 ## publish a job
 
 host the payload json somewhere on the configured trusted domain
