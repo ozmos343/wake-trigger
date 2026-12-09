@@ -393,6 +393,28 @@ def main():
             else:
                 os.environ["WAKE_CURL_RESOLVE"] = old_resolve
 
+        # 13. manifest inputs as a string (not a list) must be rejected.
+        # the sign cli already type-checks this; verify must match, so a
+        # hand-signed event with string inputs cannot slip through.
+        str_manifest = {"inputs": payload_url, "outputs": ["~/hooks/spool/out/x.json"]}
+        ev = make_event("wt-test-020", "freeform", payload_url, str_manifest)
+        r = verify_event(ev, state, record=False)
+        check("reject manifest inputs as a string",
+              r.returncode == 3 and "must be lists" in r.stderr, r.stderr.strip())
+
+        # 14. payload over the 100000-byte cap must be rejected.
+        # measured on the raw downloaded body bytes; a 4588-char payload
+        # (the connector's over-api-cap path) still verifies fine.
+        big_path = os.path.join(www, "big.json")
+        with open(big_path, "w") as f:
+            json.dump({"message": "x" * 100050}, f)
+        big_url = "http://test.casuconsulto.click:%d/payload/big.json" % port
+        big_manifest = {"inputs": [big_url], "outputs": ["~/hooks/spool/out/x.json"]}
+        ev = make_event("wt-test-021", "freeform", big_url, big_manifest)
+        r = verify_event(ev, state, record=False)
+        check("reject payload over 100000 bytes",
+              r.returncode == 3 and "too large" in r.stderr, r.stderr.strip())
+
         httpd.shutdown()
 
     print("\n%d passed, %d failed" % (PASS, FAIL))

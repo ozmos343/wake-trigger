@@ -14,10 +14,12 @@ verify order is the security model, do not reorder:
      trusted domain (default casuconsulto.click) or end with
      .<trusted domain> (suffix check, not contains). reject before
      any download.
-  2. download the payload with curl.
+  2. download the payload with curl. reject bodies over
+     MAX_PAYLOAD_BYTES (100000) raw bytes.
   3. verify the ed25519 signature over canonical json of
      {id, type, timestamp, expires_at, manifest, payload_url}.
-  4. check id / timestamp / expiry / replay (seen-ids list).
+  4. check id / timestamp / expiry / replay (seen-ids list), and that
+     the manifest inputs/outputs are lists.
   5. print verified {id, type, manifest, payload, payload_url} on stdout.
 """
 
@@ -38,6 +40,7 @@ TRUSTED_DOMAIN_ENV = "WAKE_TRUSTED_DOMAIN"
 TRUSTED_DOMAIN_CONFIG = "~/.config/wake-trigger/config.json"
 MAX_FUTURE_SKEW_SECONDS = 600
 DEFAULT_TTL_SECONDS = 3600
+MAX_PAYLOAD_BYTES = 100000
 
 
 def eprint(*args):
@@ -311,6 +314,10 @@ def cmd_verify(args):
     if dl_err:
         eprint("error: %s" % dl_err)
         return 3
+    if len(payload_bytes) > MAX_PAYLOAD_BYTES:
+        eprint("error: payload too large: %d bytes (max %d)"
+              % (len(payload_bytes), MAX_PAYLOAD_BYTES))
+        return 3
     try:
         payload = json.loads(payload_bytes.decode("utf-8"))
     except Exception as exc:
@@ -358,6 +365,9 @@ def cmd_verify(args):
         return 3
     if not isinstance(event["manifest"], dict) or "inputs" not in event["manifest"] or "outputs" not in event["manifest"]:
         eprint("error: manifest must have inputs and outputs")
+        return 3
+    if not isinstance(event["manifest"]["inputs"], list) or not isinstance(event["manifest"]["outputs"], list):
+        eprint("error: manifest inputs and outputs must be lists")
         return 3
 
     state_dir = os.path.expanduser(args.state_dir)
