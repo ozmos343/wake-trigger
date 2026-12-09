@@ -203,12 +203,16 @@ the manifest, write the result atomically to
 `~/hooks/spool/out/<id>.json`, plus any extra outputs listed in the
 manifest.
 
-## bridge (vercel to vm)
+## bridge (ec2 api to vm)
 
-the spool lives on this vm (`~/hooks/spool/in|out`) and the hub api
-runs on vercel — neither can see the other's filesystem. the bridge
-closes that gap: a vm-side poller (`bridge/bridge.py`, python3 stdlib
-only) that the hook runs best-effort at the top of every poll.
+the spool lives on this vm (`~/hooks/spool/in|out`) and the bidipoqo
+api runs on the ec2 box (`https://api.casuconsulto.click:8003`) —
+neither can see the other's filesystem. the bridge closes that gap: a
+vm-side poller (`bridge/bridge.py`, python3 stdlib only) that the hook
+runs best-effort at the top of every poll. the api used to run on
+vercel as hub serverless functions; it moved to the ec2 box dec 9,
+2026, because the hub hit vercel's hobby 12-function cap and oz
+decided there was no need to use vercel for this.
 
 flow, one `sync` run:
 
@@ -217,8 +221,8 @@ flow, one `sync` run:
    missing, unreadable, or token-less file is a clean no-op, exit 0.
 2. take a flock lock on `~/hooks/state/wake-trigger/bridge.lock`.
    if another sync is already running, skip, exit 0.
-3. `GET https://casuconsulto.click/api/bidipoqo/pending` with
-   `Authorization: Bearer <token>`, timeout 5s. response is
+3. `GET https://api.casuconsulto.click:8003/api/bidipoqo/pending`
+   with `Authorization: Bearer <token>`, timeout 5s. response is
    `{ok, events: [signed event json, ...]}`.
 4. for each event, atomic-write it to `~/hooks/spool/in/<id>.json`
    (temp file then rename), then `POST /api/bidipoqo/claim {id}`

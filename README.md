@@ -167,17 +167,22 @@ runs after harness verification.
   is no cli for it. the deploy script builds, deploys via vercel, and
   curl-verifies `https://wordspace.casuconsulto.click` live.
 
-## bridge (vercel to vm)
+## bridge (ec2 api to vm)
 
-the spool lives on this vm and the hub api runs on vercel, so the web
-form's events cannot land in `~/hooks/spool/in/` directly. the bridge
-closes the gap: `bridge/bridge.py sync`, run best-effort by the hook
-at the top of every poll, before the spool check.
+the spool lives on this vm and the bidipoqo api runs on the ec2 box
+(`https://api.casuconsulto.click:8003`), so the web form's events
+cannot land in `~/hooks/spool/in/` directly. the bridge closes the
+gap: `bridge/bridge.py sync`, run best-effort by the hook at the top
+of every poll, before the spool check. the api used to run on vercel
+as hub serverless functions; it moved to the ec2 box dec 9, 2026,
+because the hub hit vercel's hobby 12-function cap and oz decided
+there was no need to use vercel for this. see `service/README.md`
+for the service itself.
 
 - token: `~/.config/bidipoqo/bridge.json`, mode 600,
-  `{"token": "..."}` — written by the hub worker. missing or
-  unreadable means a clean no-op, exit 0. no secrets in the script.
-- pull: `GET https://casuconsulto.click/api/bidipoqo/pending`
+  `{"token": "..."}` — written when the service was set up. missing
+  or unreadable means a clean no-op, exit 0. no secrets in the script.
+- pull: `GET https://api.casuconsulto.click:8003/api/bidipoqo/pending`
   (`Authorization: Bearer <token>`) returns
   `{ok, events: [...]}`; each event is atomic-written to
   `~/hooks/spool/in/<id>.json`, then `POST /api/bidipoqo/claim {id}`.

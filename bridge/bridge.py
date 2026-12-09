@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """wake-trigger bridge — vm-side poller between the hub api and the spool.
 
-the spool lives on this vm (~/hooks/spool/in|out) and the hub api runs
-on vercel — neither can see the other's filesystem. this script is the
-bridge: it pulls signed events down from the hub and pushes results
-back up, so the hook only ever has to poll local files.
+the spool lives on this vm (~/hooks/spool/in|out) and the bidipoqo api
+runs on the ec2 box (https://api.casuconsulto.click:8003) — neither can
+see the other's filesystem. this script is the bridge: it pulls signed
+events down from the api and pushes results back up, so the hook only
+ever has to poll local files.
 
   sync: GET /api/bidipoqo/pending, atomic-write each event to
         ~/hooks/spool/in/<id>.json, then POST /api/bidipoqo/claim {id}.
@@ -14,8 +15,8 @@ back up, so the hook only ever has to poll local files.
 
 python3 stdlib only (urllib, fcntl). no deps, no secrets in the script:
 the bridge token comes only from ~/.config/bidipoqo/bridge.json
-(mode 600, {"token": "..."}), written by the hub worker. a missing or
-unreadable config file is a clean no-op, exit 0.
+(mode 600, {"token": "..."}), written when the service was set up. a
+missing or unreadable config file is a clean no-op, exit 0.
 
 failure behaviour: always exit 0, never raise, never slow the hook.
 total budget ~10s; any error fails silent (stderr only). a flock
@@ -23,7 +24,7 @@ lockfile at ~/hooks/state/wake-trigger/bridge.lock skips the run if
 another sync is already in progress.
 
 usage: python3 bridge/bridge.py sync
-env (test only): BRIDGE_BASE_URL overrides the hub origin, e.g.
+env (test only): BRIDGE_BASE_URL overrides the api origin, e.g.
 http://127.0.0.1:PORT against a local fake server.
 """
 import fcntl
@@ -35,7 +36,7 @@ import time
 import urllib.error
 import urllib.request
 
-DEFAULT_BASE_URL = "https://casuconsulto.click"
+DEFAULT_BASE_URL = "https://api.casuconsulto.click:8003"
 CONFIG_PATH = "~/.config/bidipoqo/bridge.json"
 STATE_DIR = "~/hooks/state/wake-trigger"
 LOCK_FILE = "~/hooks/state/wake-trigger/bridge.lock"
@@ -110,7 +111,7 @@ def cmd_sync():
     deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
     token = load_token()
     if not token:
-        # no config yet (hub worker has not written one) — clean no-op.
+        # no config yet (operator has not written one) — clean no-op.
         return 0
     state_dir = os.path.expanduser(STATE_DIR)
     os.makedirs(state_dir, exist_ok=True)
