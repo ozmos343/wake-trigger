@@ -63,8 +63,13 @@ echo "== .env (values read from the vm, never printed) =="
 # build the file locally first: if a required secret is missing the
 # python exits non-zero and set -e aborts BEFORE anything is copied,
 # so a good .env on the box is never clobbered by an empty file.
+# preserve an existing machine-submit token across .env rebuilds
+# (Dec 10, 2026): the token lives only on the box; a rebuild that
+# dropped it would break tasks dispatch silently. fetched here, never
+# printed, passed to the python below as an env var.
+EXISTING_SUBMIT_TOKEN="$(ssh -i "$KEY" "$BOX" "grep -h '^BIDIPOQO_SUBMIT_TOKEN=' $REMOTE/.env 2>/dev/null | cut -d= -f2- || true")"
 TMPENV="$(mktemp)"
-python3 - "$REMOTE" > "$TMPENV" <<'PYEOF'
+BIDIPOQO_SUBMIT_TOKEN="$EXISTING_SUBMIT_TOKEN" python3 - "$REMOTE" > "$TMPENV" <<'PYEOF'
 import json, os, sys
 remote = sys.argv[1]
 bridge = json.load(open(os.path.expanduser("~/.config/bidipoqo/bridge.json")))["token"]
@@ -83,6 +88,9 @@ for name in ("BIDIPOQO_UI_PASSCODE_HASH", "BIDIPOQO_UI_SECRET"):
         print("missing required secret in environment: %s" % name, file=sys.stderr)
         sys.exit(1)
     lines.append("%s=%s" % (name, value))
+submit_token = os.environ.get("BIDIPOQO_SUBMIT_TOKEN", "")
+if submit_token:
+    lines.append("BIDIPOQO_SUBMIT_TOKEN=%s" % submit_token)
 print("\n".join(lines))
 PYEOF
 scp -i "$KEY" -o StrictHostKeyChecking=accept-new "$TMPENV" "$BOX:$REMOTE/.env"
