@@ -10,7 +10,8 @@ WorkingDirectory=/home/ubuntu/bidipoqo
 Environment=PYTHONUNBUFFERED=1
 # secrets live in /home/ubuntu/bidipoqo/.env (chmod 600, never in the
 # repo): BIDIPOQO_UI_PASSCODE_HASH, BIDIPOQO_UI_SECRET,
-# BIDIPOQO_BRIDGE_TOKEN. the publisher key is
+# BIDIPOQO_BRIDGE_TOKEN, BIDIPOQO_SUBMIT_TOKEN (machine submit,
+# Dec 10 2026). the publisher key is
 # /home/ubuntu/bidipoqo/publisher-private.pem (chmod 600). the "-"
 # prefix makes the file optional, but the service fails closed at
 # startup if a required secret is missing.

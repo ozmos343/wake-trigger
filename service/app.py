@@ -16,6 +16,9 @@ upstash kv is replaced by a local sqlite db under the service dir.
 
   POST /api/bidipoqo/auth    — passcode -> session cookie; DELETE logs out
   POST /api/bidipoqo/submit  — authed. sign a freeform event, queue it
+  POST /api/bidipoqo/submit-machine — machine auth (Bearer
+       BIDIPOQO_SUBMIT_TOKEN, no session cookie). same signing/storage
+       code path as /submit, type hardcoded freeform, text cap 20000.
   GET  /api/bidipoqo/payload?id=bp-... — public. the stored payload json
   GET  /api/bidipoqo/status?id=bp-...  — authed. pending | ok | needs | error
        ("needs" = a turn returned status ok but details.done false —
@@ -38,6 +41,9 @@ config (env, or /home/ubuntu/bidipoqo/.env via systemd EnvironmentFile):
                                the passcode, same as the vercel _lib.js)
   BIDIPOQO_BRIDGE_TOKEN      — bearer token for the bridge endpoints
                                (required)
+  BIDIPOQO_SUBMIT_TOKEN      — bearer token for the machine submit
+                               endpoint (optional; /submit-machine
+                               401s without it)
   BIDIPOQO_PUBLISHER_PRIVATE_KEY — path to the ed25519 publisher pem
                                (default ./publisher-private.pem, mode 600)
   BIDIPOQO_PUBLIC_BASE       — public base url for payload urls
@@ -74,6 +80,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 
 MAX_TEXT = 2000
+MAX_MACHINE_TEXT = 20000
 MAX_BODY_BYTES = 256 * 1024
 SESSION_TTL_MS = 24 * 60 * 60 * 1000
 EVENT_TTL_SECONDS = 3600
@@ -123,11 +130,11 @@ def new_event_id(now):
     return "bp-%s-%s" % (stamp, uuid.uuid4().hex[:6])
 
 
-def clean_text(text):
+def clean_text(text, max_chars=MAX_TEXT):
     if not isinstance(text, str):
         return None
     t = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).strip()
-    if not t or len(t) > MAX_TEXT:
+    if not t or len(t) > max_chars:
         return None
     return t
 
@@ -229,6 +236,18 @@ def authed_ui(request):
 
 def authed_bridge(request):
     token = env("BIDIPOQO_BRIDGE_TOKEN")
+    if not token:
+        return False
+    auth = request.headers.get("authorization", "")
+    if not auth.startswith("Bearer "):
+        return False
+    return timing_safe_equal(auth[7:].strip(), token)
+
+
+def authed_machine(request):
+    # machine submit only: bearer token from env, read per request.
+    # no session cookie is accepted here.
+    token = env("BIDIPOQO_SUBMIT_TOKEN")
     if not token:
         return False
     auth = request.headers.get("authorization", "")
@@ -386,7 +405,37 @@ async def submit(request: Request):
     text = clean_text(body.get("text"))
     if text is None:
         return err(400, "text is required, max 2000 chars")
+    try:
+        event_id = store_event(text)
+    except Exception as exc:
+        return err(503, str(exc))
+    return ok({"id": event_id})
 
+
+@app.post("/api/bidipoqo/submit-machine")
+async def submit_machine(request: Request):
+    # machine submit (tasks api dispatch): same signing/storage code
+    # path as /submit, type hardcoded freeform, but auth is the bearer
+    # submit token only — no session cookie — and the text cap is 20000.
+    if not authed_machine(request):
+        return err(401, "unauthorized")
+    try:
+        body = await read_json(request)
+    except Exception:
+        return err(400, "invalid json")
+    text = clean_text(body.get("text"), max_chars=MAX_MACHINE_TEXT)
+    if text is None:
+        return err(400, "text is required, max 20000 chars")
+    try:
+        event_id = store_event(text)
+    except Exception as exc:
+        return err(503, str(exc))
+    return ok({"id": event_id})
+
+
+def store_event(text):
+    """sign a freeform event and queue it. shared by /submit and
+    /submit-machine; returns the new event id, raises on sign failure."""
     now = datetime.now(timezone.utc)
     event_id = new_event_id(now)
     timestamp = iso_utc(now)
@@ -406,10 +455,7 @@ async def submit(request: Request):
         "manifest": manifest,
         "payload_url": payload_url,
     }
-    try:
-        signature = sign_event(fields)
-    except Exception as exc:
-        return err(503, str(exc))
+    signature = sign_event(fields)
     event = dict(fields)
     event["signature"] = signature
     payload = {"message": text}
@@ -420,7 +466,7 @@ async def submit(request: Request):
     conn.execute("INSERT OR IGNORE INTO pending (id) VALUES (?)", (event_id,))
     conn.commit()
     conn.close()
-    return ok({"id": event_id})
+    return event_id
 
 
 @app.get("/api/bidipoqo/payload")
