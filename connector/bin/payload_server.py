@@ -46,10 +46,21 @@ CONTEXT_DIR = os.path.join(PAYLOAD_DIR, "context")
 
 
 class Handler(BaseHTTPRequestHandler):
+    """loopback http handler: /health, /payload/<bp-id>.json, /context/<name>.json, /raw/<name>.
+
+    read-only and name-confined: every route validates the filename
+    against a strict pattern before it becomes a path, there is no
+    directory listing, and non-json payload/context bodies 404 rather
+    than being served -- the worker's harness would reject them anyway,
+    and failing here keeps the error local. no auth: files are inert
+    without a signed event pointing at them.
+    """
     def log_message(self, *args):
+        """silence per-request logging; this server runs detached for days."""
         pass
 
     def _json(self, status, obj):
+        """send a small json response with explicit content length."""
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -58,6 +69,13 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        """route one GET; anything unmatched is a json 404.
+
+        /raw/ is the probe escape hatch: serve a staged file verbatim with
+        no json validation, so malformed-payload rejection can be tested
+        end to end. it keeps the same safe-name rule and directory
+        confinement as the validated routes.
+        """
         parsed = urlparse(self.path)
         if parsed.path == "/health":
             self._json(200, {"ok": True, "service": "bidipoqo-payloads"})
@@ -116,6 +134,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    """cli entry point: bind 127.0.0.1 only and serve forever.
+
+    --dir relocates the payload dir (context/ is derived from it); the
+    globals are rebound because Handler reads them per request. started
+    detached by bidipoqo.py ensure_server; a vm restart is healed by
+    the next submit.
+    """
     global PAYLOAD_DIR, CONTEXT_DIR
     parser = argparse.ArgumentParser(description="bidipoqo local payload server")
     parser.add_argument("--port", type=int, default=8765)

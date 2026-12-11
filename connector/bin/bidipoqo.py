@@ -76,16 +76,28 @@ def eprint(*args):
 
 
 def new_event_id(now=None):
+    """bp-YYYYMMDD-HHMMSS-<6 hex> id, same format the api mints.
+
+    shared format is deliberate: the bridge posts connector results back
+    to the api by id, and the api validates ids against this shape.
+    """
     now = now or datetime.now(timezone.utc)
     stamp = now.strftime("%Y%m%d-%H%M%S")
     return "bp-%s-%s" % (stamp, uuid.uuid4().hex[:6])
 
 
 def payload_url(job_id):
+    """trusted-domain url the worker downloads this job's payload from.
+
+    local.casuconsulto.click passes the harness host check; the worker
+    resolves it to the loopback payload server via WAKE_CURL_RESOLVE
+    (hooks/PROMPT.md), so the payload never leaves the vm.
+    """
     return "http://%s:%d/payload/%s.json" % (SERVER_HOST, SERVER_PORT, job_id)
 
 
 def server_health():
+    """true iff the loopback payload server answers /health."""
     try:
         with urllib.request.urlopen(
                 "http://127.0.0.1:%d/health" % SERVER_PORT, timeout=2) as resp:
@@ -95,6 +107,13 @@ def server_health():
 
 
 def ensure_server():
+    """start the loopback payload server if it is not already up.
+
+    detached (own session) so it outlives this cli invocation, with
+    pid/log under the wake-trigger state dir. submit depends on it: the
+    signed event points at its url, so a dead server means the worker's
+    payload download fails and the job is rejected.
+    """
     if server_health():
         return True
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -117,6 +136,11 @@ def ensure_server():
 
 
 def atomic_write_json(path, obj):
+    """write json via temp file in the same dir, then rename into place.
+
+    payload and context files are read by the worker over http while
+    this cli may be writing the next one; readers must see whole files.
+    """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp.%d" % os.getpid()
     with open(tmp, "w", encoding="utf-8") as f:
@@ -126,6 +150,12 @@ def atomic_write_json(path, obj):
 
 
 def prune_payloads(max_age_seconds=86400):
+    """delete payload files older than a day (best effort).
+
+    payloads are single-job and the event ttl is an hour; anything a day
+    old is unreachable. failures are ignored -- pruning must never block
+    a submit.
+    """
     now = time.time()
     try:
         for name in os.listdir(PAYLOAD_DIR):
@@ -146,10 +176,19 @@ CONTEXT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]+\.json$")
 
 
 def context_url(name):
+    """trusted-domain url for a published context file (manifest input)."""
     return "http://%s:%d/context/%s" % (SERVER_HOST, SERVER_PORT, name)
 
 
 def cmd_publish_context(name, file_path):
+    """publish-context: stage a json file for follow-up manifests.
+
+    multi-turn context passes by file, not by side chat: a follow-up
+    event lists this url in its manifest inputs, and the worker reads
+    the previous turn's state through the manifest -- the sanctioned
+    read path. name is restricted to a safe .json filename because it
+    becomes a path under the payload dir. prints {name, url}.
+    """
     if not name or not CONTEXT_NAME_RE.match(name):
         eprint("error: --name must be a safe .json filename, e.g. w1-context.json")
         return 2
@@ -174,6 +213,16 @@ JOB_TYPES = {"freeform", "deploy-wordspace"}
 
 def cmd_submit(text, ttl_seconds, extra_inputs, text_file=None,
                job_type="freeform", export_path=None):
+    """submit: sign and spool one job as a direct local publisher.
+
+    writes the payload ({"message": text} for freeform, {"export_path"}
+    or {} for deploy-wordspace), ensures the payload server, then signs
+    via the harness cli by path -- this helper never reads the private
+    key itself. the event lands straight in spool/in for the hook; no
+    web api, no passcode (that gates the web ui, not the main agent).
+    extra_inputs are appended to the manifest inputs (e.g. context urls
+    from publish-context). prints {id, type, payload_url}.
+    """
     if job_type not in JOB_TYPES:
         eprint("error: --type must be one of %s" % sorted(JOB_TYPES))
         return 2
@@ -222,6 +271,12 @@ def cmd_submit(text, ttl_seconds, extra_inputs, text_file=None,
 
 
 def result_state(job_id):
+    """where a job stands, inferred from which spool dir holds its file.
+
+    done (result in out/, returned parsed) / rejected / running
+    (claimed, in processing/) / queued (still in in/) / unknown. the
+    spool layout is the state machine; there is no separate registry.
+    """
     out_path = os.path.join(SPOOL_OUT, job_id + ".json")
     if os.path.exists(out_path):
         with open(out_path, "r", encoding="utf-8") as f:
@@ -236,6 +291,7 @@ def result_state(job_id):
 
 
 def cmd_result(job_id):
+    """result: print the job's result json, or its state if not done yet."""
     if not job_id or not ID_RE.match(job_id):
         eprint("error: --id must be a bp-YYYYMMDD-HHMMSS-xxxxxx id")
         return 2
@@ -248,6 +304,12 @@ def cmd_result(job_id):
 
 
 def cmd_wait(job_id, timeout):
+    """wait: poll spool/out every 5s until done, rejected, or timeout.
+
+    5s matches the hook poll cadence; faster polling learns nothing
+    sooner. exit 0 only when a result landed; rejected/timeout exit 1
+    with a pending/error body so callers can branch on it.
+    """
     if not job_id or not ID_RE.match(job_id):
         eprint("error: --id must be a bp-YYYYMMDD-HHMMSS-xxxxxx id")
         return 2
@@ -269,6 +331,7 @@ def cmd_wait(job_id, timeout):
 
 
 def cmd_list(limit):
+    """list: recent results from spool/out, newest first, summary fields only."""
     entries = []
     try:
         names = os.listdir(SPOOL_OUT)
@@ -297,11 +360,23 @@ def cmd_list(limit):
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """redirect handler that refuses: api reads must not silently follow.
+
+    a redirect from the api origin would mean the endpoint moved or is
+    being intercepted; failing loudly beats reading json from wherever
+    it points.
+    """
     def redirect_request(self, *args):
         raise RuntimeError("redirect refused, verify the endpoint")
 
 
 def api_get_json(path):
+    """unauthenticated GET against the public api; parsed json or None.
+
+    only the public reads (health, payload) go through here -- this
+    helper holds no api credentials by design. http errors print to
+    stderr and return None.
+    """
     req = urllib.request.Request(BASE_URL + path, method="GET")
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as resp:
@@ -316,6 +391,7 @@ def api_get_json(path):
 
 
 def cmd_health():
+    """health: public api health read (is the ec2 service up?)."""
     body = api_get_json("/health")
     if body is None:
         return 1
@@ -324,6 +400,7 @@ def cmd_health():
 
 
 def cmd_payload(event_id):
+    """payload: public api payload read for one event id."""
     if not event_id:
         eprint("error: --id is required")
         return 2
@@ -335,6 +412,12 @@ def cmd_payload(event_id):
 
 
 def parse_opts(args, wanted):
+    """minimal --flag value parser for the wanted flags.
+
+    hand-rolled instead of argparse so unknown/extra args are ignored
+    rather than fatal, and repeatable flags (--input) can be collected
+    separately by the caller. last occurrence of a flag wins.
+    """
     opts = {}
     i = 0
     while i < len(args):
@@ -347,6 +430,11 @@ def parse_opts(args, wanted):
 
 
 def main():
+    """cli entry point: submit | publish-context | result | wait | list | health | payload.
+
+    no/unknown command prints the module docstring (the usage contract)
+    to stderr and exits 2.
+    """
     if len(sys.argv) < 2:
         print(__doc__.strip(), file=sys.stderr)
         return 2
