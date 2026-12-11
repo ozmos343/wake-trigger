@@ -54,6 +54,11 @@ def eprint(*args):
 
 
 def base_url():
+    """api origin: BRIDGE_BASE_URL override (tests only) or the ec2 api mount.
+
+    the default already includes the /bidipoqo router mount; endpoint
+    paths appended to it carry the app's own /api/bidipoqo prefix.
+    """
     return os.environ.get("BRIDGE_BASE_URL", "").strip() or DEFAULT_BASE_URL
 
 
@@ -72,6 +77,13 @@ def load_token():
 
 
 def http_json(method, url, token, body=None, timeout=REQUEST_TIMEOUT):
+    """one authenticated json request to the bidipoqo api.
+
+    returns (status, parsed body). http and transport failures raise
+    RuntimeError with the detail inline; callers treat any raise as
+    fail-silent (stderr only, exit 0) because the bridge must never
+    break or slow the hook poll that invokes it.
+    """
     req = urllib.request.Request(url, method=method)
     req.add_header("Authorization", "Bearer " + token)
     data = None
@@ -92,6 +104,11 @@ def http_json(method, url, token, body=None, timeout=REQUEST_TIMEOUT):
 
 
 def atomic_write_json(path, obj):
+    """write json via temp file in the same dir, then rename into place.
+
+    a pulled event must appear in spool/in whole or not at all: the hook
+    claims whatever *.json it finds there on its next 5s poll.
+    """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp.%d" % os.getpid()
     with open(tmp, "w", encoding="utf-8") as f:
@@ -101,6 +118,12 @@ def atomic_write_json(path, obj):
 
 
 def load_uploaded(path):
+    """result ids already pushed to the api (append-only state file).
+
+    this is the bridge's only dedupe for results: an id in this set is
+    never re-posted, so a result reaches the api exactly once even
+    though spool/out keeps the file.
+    """
     uploaded = set()
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
@@ -109,6 +132,14 @@ def load_uploaded(path):
 
 
 def cmd_sync():
+    """one bridge sync run: pull pending events, push new results.
+
+    guards, in order: no token configured is a clean no-op (the web path
+    simply is not set up); a non-blocking flock means a concurrent sync
+    skips rather than queues, since the next hook poll retries in ~5s
+    anyway. the whole run shares one ~10s deadline so it can never
+    stall the hook. always returns 0.
+    """
     deadline = time.monotonic() + TOTAL_BUDGET_SECONDS
     token = load_token()
     if not token:
@@ -140,6 +171,18 @@ def cmd_sync():
 
 
 def _sync(token, deadline):
+    """the sync body, run under the lock with a shared deadline.
+
+    pull: GET pending, atomic-write each event to spool/in, then claim
+    it. write-before-claim is deliberate: if the claim fails the event
+    is already local and the next poll re-claims it, whereas claiming
+    first could lose the event entirely. ids are checked against
+    SAFE_ID before becoming filenames -- the api response is not trusted
+    to name local files. push: POST each spool/out result not in
+    bridge-uploaded, recording the id only after a 200, so a failed
+    upload is retried next poll instead of being marked done.
+    every failure is logged to stderr and swallowed; returns 0.
+    """
     def remaining():
         return max(0.0, deadline - time.monotonic())
 
@@ -234,6 +277,11 @@ def _sync(token, deadline):
 
 
 def main():
+    """cli entry point: the only subcommand is `sync`.
+
+    even a usage error returns 0: this runs at the top of every hook
+    poll, and nothing about the bridge may ever break that poll.
+    """
     if len(sys.argv) != 2 or sys.argv[1] != "sync":
         eprint("usage: bridge.py sync")
         return 0

@@ -7,6 +7,18 @@
 # if there is no job, stays silent.
 # verification is NOT done here — that is the harness's job, in the
 # worker run. this script only claims and wakes.
+#
+# why polling: a shell script cannot wake the agent directly; the
+# runtime wakes it on a cron clock or a hook's polled condition, and
+# this 5s spool poll is that final hop (SPEC.md). one job per poll,
+# oldest first, so a burst drains in submission order across polls
+# instead of one worker turn juggling several events.
+#
+# interface: sourced runtime provides silent/wake; HATCH_HOOK_DRY_RUN=1
+# reports without claiming. the claimed file in processing/ is what
+# the worker hands to harness verify (hooks/PROMPT.md); on rejection
+# the worker moves it to rejected/, on success the result lands in
+# spool/out/<id>.json. this script never deletes anything.
 set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
 
