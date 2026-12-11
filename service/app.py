@@ -92,24 +92,39 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def env(name, default=""):
+    """config is env-only (systemd EnvironmentFile in production); see module docstring."""
     return os.environ.get(name, default)
 
 
 def public_base():
+    """public base url payload urls are built from.
+
+    must be on the trusted domain: the harness rejects any payload_url
+    whose host is not, before downloading. the /bidipoqo suffix is the
+    api-router mount, so payload urls resolve back to this service.
+    """
     return env("BIDIPOQO_PUBLIC_BASE", "https://api.casuconsulto.click/bidipoqo").rstrip("/")
 
 
 def data_dir():
+    """sqlite dir (BIDIPOQO_DATA_DIR or ./data), created on demand."""
     d = env("BIDIPOQO_DATA_DIR", os.path.join(BASE_DIR, "data"))
     os.makedirs(d, exist_ok=True)
     return d
 
 
 def db_path():
+    """sqlite file holding payloads/events/results/pending/claimed."""
     return os.path.join(data_dir(), "bidipoqo.db")
 
 
 def session_secret():
+    """hmac secret for session cookies, with the legacy fallback chain.
+
+    BIDIPOQO_UI_SECRET, then the passcode hash, then the passcode --
+    mirrors the old vercel _lib.js so existing sessions/config keep
+    working. empty means no session can verify (fail closed).
+    """
     return (
         env("BIDIPOQO_UI_SECRET")
         or env("BIDIPOQO_UI_PASSCODE_HASH")
@@ -118,19 +133,38 @@ def session_secret():
 
 
 def canonical_json(obj):
+    """canonical json string the event signature covers.
+
+    must stay byte-identical to harness.canonical_json (sorted keys,
+    tight separators) or the harness will reject every event this
+    service signs.
+    """
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
 
 def iso_utc(dt):
+    """event timestamp format: iso 8601 utc, second precision, Z suffix."""
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def new_event_id(now):
+    """bp-YYYYMMDD-HHMMSS-<6 hex> id, same shape the connector mints.
+
+    the shared format is load-bearing: bridge/connector results are
+    stored by id, and ID_RE validation on the api accepts both origins.
+    """
     stamp = now.strftime("%Y%m%d-%H%M%S")
     return "bp-%s-%s" % (stamp, uuid.uuid4().hex[:6])
 
 
 def clean_text(text, max_chars=MAX_TEXT):
+    """validate submit text: string, control chars stripped, non-empty, capped.
+
+    returns the cleaned text or None (caller answers 400). the cap is a
+    parameter because web submits (2000) and machine submits (20000)
+    deliberately differ; the text becomes the freeform payload message
+    verbatim, so nothing else is normalised away.
+    """
     if not isinstance(text, str):
         return None
     t = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).strip()
@@ -140,12 +174,21 @@ def clean_text(text, max_chars=MAX_TEXT):
 
 
 def timing_safe_equal(a, b):
+    """constant-time compare for tokens/hashes; never == on secrets."""
     return hmac.compare_digest(str(a), str(b))
 
 
 # ------------------------------------------------------------------ store
 
 def db():
+    """open the sqlite store, creating tables if absent.
+
+    five tables: payloads/events/results are ttl'd key-value rows;
+    pending/claimed are id sets tracking the bridge handoff (an event
+    is pending until the bridge claims it into the vm spool). schema is
+    created inline on every open -- there is no migration step, and the
+    store is a queue with a 1h ttl, not an archive.
+    """
     conn = sqlite3.connect(db_path())
     conn.execute(
         "CREATE TABLE IF NOT EXISTS payloads"
@@ -166,6 +209,12 @@ def db():
 
 
 def prune(conn):
+    """delete expired payload/event/result rows.
+
+    expiry mirrors the signed event ttl: once an event expires the
+    harness would reject it anyway, so its payload/result rows are dead
+    weight. called opportunistically on reads and at startup.
+    """
     now = int(time.time())
     for table in ("payloads", "events", "results"):
         conn.execute("DELETE FROM %s WHERE expires_at <= ?" % table, (now,))
@@ -173,6 +222,7 @@ def prune(conn):
 
 
 def kv_get(conn, table, key):
+    """ttl-aware read: prune first, so an expired row reads as missing."""
     prune(conn)
     row = conn.execute(
         "SELECT body FROM %s WHERE id = ?" % table, (key,)
@@ -181,6 +231,7 @@ def kv_get(conn, table, key):
 
 
 def kv_set(conn, table, key, body, ttl=EVENT_TTL_SECONDS):
+    """insert-or-replace a row with an expiry ttl seconds out (default: event ttl)."""
     expires = int(time.time()) + ttl
     conn.execute(
         "INSERT OR REPLACE INTO %s (id, body, expires_at) VALUES (?, ?, ?)"
@@ -193,6 +244,11 @@ def kv_set(conn, table, key, body, ttl=EVENT_TTL_SECONDS):
 # ------------------------------------------------------------------- auth
 
 def sign_session(exp_ms):
+    """mint a session token: base64url {v, exp} payload + hmac-sha256 sig.
+
+    stateless by design -- verification needs only the secret, no
+    session table. exp is epoch milliseconds.
+    """
     payload = base64.urlsafe_b64encode(
         json.dumps({"v": 1, "exp": exp_ms}, separators=(",", ":")).encode("utf-8")
     ).decode("ascii").rstrip("=")
@@ -203,6 +259,11 @@ def sign_session(exp_ms):
 
 
 def verify_session(token):
+    """true iff the token's hmac checks out and it has not expired.
+
+    any malformation is False, never an exception: this sits on the
+    auth path of every ui request.
+    """
     secret = session_secret()
     if not token or not secret:
         return False
@@ -225,6 +286,11 @@ def verify_session(token):
 
 
 def authed_ui(request):
+    """ui auth: session cookie, or the same token as a Bearer header.
+
+    the bearer form exists for non-browser callers holding a session
+    token; both forms verify identically.
+    """
     token = request.cookies.get(SESSION_COOKIE_NAME, "")
     if verify_session(token):
         return True
@@ -235,6 +301,12 @@ def authed_ui(request):
 
 
 def authed_bridge(request):
+    """bridge auth: Bearer BIDIPOQO_BRIDGE_TOKEN, read per request.
+
+    guards pending/claim/result -- the endpoints that move signed
+    events and results between this box and the vm spool. no token
+    configured means nobody is authed (fail closed).
+    """
     token = env("BIDIPOQO_BRIDGE_TOKEN")
     if not token:
         return False
@@ -247,6 +319,12 @@ def authed_bridge(request):
 def authed_machine(request):
     # machine submit only: bearer token from env, read per request.
     # no session cookie is accepted here.
+    """machine-submit auth: Bearer BIDIPOQO_SUBMIT_TOKEN only.
+
+    deliberately separate from ui and bridge auth: a leaked submit
+    token can queue freeform jobs but cannot read results or claim
+    events, and no session cookie is accepted on this path.
+    """
     token = env("BIDIPOQO_SUBMIT_TOKEN")
     if not token:
         return False
@@ -257,6 +335,11 @@ def authed_machine(request):
 
 
 def passcode_matches(passcode):
+    """check a ui passcode against the configured sha256 hash.
+
+    plaintext BIDIPOQO_UI_PASSCODE is a fallback only, for setups that
+    have not hashed yet. comparisons are constant-time.
+    """
     if not isinstance(passcode, str) or not passcode:
         return False
     h = env("BIDIPOQO_UI_PASSCODE_HASH")
@@ -270,10 +353,18 @@ def passcode_matches(passcode):
 
 
 def is_https(request):
+    """https as seen by the client: caddy terminates tls, so trust x-forwarded-proto."""
     return request.headers.get("x-forwarded-proto", "") == "https" or request.url.scheme == "https"
 
 
 def session_cookie_value(request, token, max_age):
+    """Set-Cookie value for the session token.
+
+    HttpOnly + SameSite=Strict always; Secure only when the request
+    arrived over https (so local http testing still works). Path is
+    SESSION_COOKIE_PATH (/bidipoqo): it must prefix the public request
+    paths or the browser will not send the cookie back.
+    """
     secure = "; Secure" if is_https(request) else ""
     return (
         "%s=%s; HttpOnly; SameSite=Strict; Path=%s; Max-Age=%d%s"
@@ -284,6 +375,7 @@ def session_cookie_value(request, token, max_age):
 # ------------------------------------------------------------------ signing
 
 def publisher_key_path():
+    """ed25519 publisher private key path (env override, else beside app.py)."""
     return env(
         "BIDIPOQO_PUBLISHER_PRIVATE_KEY",
         os.path.join(BASE_DIR, "publisher-private.pem"),
@@ -293,6 +385,16 @@ def publisher_key_path():
 def sign_event(fields):
     # mirror harness.run_openssl_sign exactly: pkeyutl needs a file
     # with a known size (-in), it cannot sign from stdin.
+    """sign event fields with the publisher key; return base64 signature.
+
+    the signed freeform loop in one function: this service is a
+    publisher, so it holds a private key and signs exactly what the
+    harness verifies -- canonical json of {id, type, timestamp,
+    expires_at, manifest, payload_url}, openssl pkeyutl -rawin. the
+    payload content is not signed; it is trusted by being served from
+    this trusted-domain host. raises RuntimeError on openssl failure
+    (callers answer 503 and queue nothing).
+    """
     import tempfile
 
     data = canonical_json(fields).encode("utf-8")
@@ -335,20 +437,33 @@ app.add_middleware(
 
 @app.middleware("http")
 async def no_store(request, call_next):
+    """middleware: Cache-Control no-store on every response.
+
+    payloads, statuses and pending events are per-job state; a cached
+    copy would hand a poller a stale pending/result or replay a claimed
+    event.
+    """
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     return response
 
 
 def err(status, message):
+    """uniform error body {ok: false, error}; every endpoint fails in this shape."""
     return JSONResponse(status_code=status, content={"ok": False, "error": message})
 
 
 def ok(content):
+    """uniform success body {ok: true, ...}; the bridge checks body.ok, not just status."""
     return JSONResponse(status_code=200, content={"ok": True, **content})
 
 
 async def read_json(request):
+    """read a json request body, capped at MAX_BODY_BYTES.
+
+    raises ValueError on an oversized body and json errors on malformed
+    input; endpoints translate both to 400. empty body reads as {}.
+    """
     raw = await request.body()
     if len(raw) > MAX_BODY_BYTES:
         raise ValueError("body too large")
@@ -358,11 +473,13 @@ async def read_json(request):
 
 
 def valid_id(id_value):
+    """true iff the value is a well-formed bp- event id (see new_event_id)."""
     return isinstance(id_value, str) and bool(ID_RE.match(id_value))
 
 
 @app.get("/health")
 async def health():
+    """GET /health -- unauthed smoke test for deploys and the bridge-less checks."""
     return {"ok": True, "service": "bidipoqo"}
 
 
@@ -370,11 +487,19 @@ async def health():
 async def root():
     # reachable publicly as /bidipoqo/ (caddy strips the prefix):
     # a bare visit shows the service instead of a bare Not Found.
+    """GET / -- bare-visit identity response; the submission page is served elsewhere."""
     return {"ok": True, "service": "bidipoqo"}
 
 
 @app.api_route("/api/bidipoqo/auth", methods=["POST", "DELETE"])
 async def auth(request: Request):
+    """POST /api/bidipoqo/auth: passcode -> session cookie. DELETE: log out.
+
+    login answers {ok, exp} and sets the cookie; a wrong passcode is a
+    flat 401 with no hint about which part failed. logout clears the
+    cookie (Max-Age=0) and needs no auth -- clearing a cookie is safe
+    for anyone to ask.
+    """
     if request.method == "DELETE":
         response = JSONResponse(status_code=200, content={"ok": True})
         response.headers["Set-Cookie"] = session_cookie_value(request, "", 0)
@@ -396,6 +521,13 @@ async def auth(request: Request):
 
 @app.post("/api/bidipoqo/submit")
 async def submit(request: Request):
+    """POST /api/bidipoqo/submit -- ui-authed freeform submit.
+
+    body {text} (max 2000 chars). the job type is hardcoded freeform in
+    store_event and never taken from the client: the web form is an
+    idea/instruction inbox for the agent worker, not a general job api.
+    answers {ok, id}; poll /status with that id.
+    """
     if not authed_ui(request):
         return err(401, "unauthorized")
     try:
@@ -417,6 +549,13 @@ async def submit_machine(request: Request):
     # machine submit (tasks api dispatch): same signing/storage code
     # path as /submit, type hardcoded freeform, but auth is the bearer
     # submit token only — no session cookie — and the text cap is 20000.
+    """POST /api/bidipoqo/submit-machine -- bearer-token freeform submit.
+
+    same signing/storage as /submit (store_event), different door:
+    machine auth instead of a session, 20000-char cap instead of 2000,
+    for programmatic dispatchers (e.g. tasks api). 401s outright when
+    BIDIPOQO_SUBMIT_TOKEN is unset.
+    """
     if not authed_machine(request):
         return err(401, "unauthorized")
     try:
@@ -471,6 +610,13 @@ def store_event(text):
 
 @app.get("/api/bidipoqo/payload")
 async def payload(request: Request):
+    """GET /api/bidipoqo/payload?id=bp-... -- the stored payload json, public.
+
+    public on purpose: the worker's harness downloads this url with no
+    credentials, and the payload is inert without a signed event
+    pointing at it -- only the key holder can sign one. the id format
+    is validated and unknown/expired ids 404.
+    """
     event_id = request.query_params.get("id", "")
     if not valid_id(event_id):
         return err(400, "invalid id")
@@ -488,6 +634,16 @@ async def payload(request: Request):
 
 @app.get("/api/bidipoqo/status")
 async def status(request: Request):
+    """GET /api/bidipoqo/status?id=bp-... -- ui-authed job status.
+
+    pending until a result is pushed back by the bridge, then ok /
+    error from the result, with one chain-aware twist: status ok but
+    details.done false reads as "needs". that is the multi-turn
+    handoff -- e.g. the worker cannot send chat messages, so it returns
+    done:false with a needs.deliver block for the main agent to deliver
+    and a follow-up turn to verify. "needs" means the chain is still
+    running, not finished; clients must keep polling / expect a new turn.
+    """
     if not authed_ui(request):
         return err(401, "unauthorized")
     event_id = request.query_params.get("id", "")
@@ -520,6 +676,13 @@ async def status(request: Request):
 
 @app.get("/api/bidipoqo/pending")
 async def pending(request: Request):
+    """GET /api/bidipoqo/pending -- bridge-authed unclaimed signed events.
+
+    the pull half of the bridge sync: events still in pending and not
+    yet claimed. the bridge writes each to the vm spool, then claims
+    it; until then it is re-offered on every poll, which is what makes
+    a lost claim self-healing.
+    """
     if not authed_bridge(request):
         return err(401, "unauthorized")
     conn = db()
@@ -543,6 +706,12 @@ async def pending(request: Request):
 
 @app.post("/api/bidipoqo/claim")
 async def claim(request: Request):
+    """POST /api/bidipoqo/claim {id} -- bridge-authed claim of one event.
+
+    moves the id pending -> claimed so it stops being offered. claiming
+    an unknown id is accepted (idempotent): the bridge may re-claim
+    after a crash, and that must not error the sync.
+    """
     if not authed_bridge(request):
         return err(401, "unauthorized")
     try:
@@ -561,6 +730,12 @@ async def claim(request: Request):
 
 @app.post("/api/bidipoqo/result")
 async def result(request: Request):
+    """POST /api/bidipoqo/result {id, result} -- bridge-authed result push.
+
+    stores the worker result by id for /status to serve. stored without
+    requiring a prior event on this service: connector-submitted jobs
+    (signed on the vm, same bp- id format) report back through here too.
+    """
     if not authed_bridge(request):
         return err(401, "unauthorized")
     try:
@@ -603,6 +778,13 @@ def check_config():
 
 @app.on_event("startup")
 async def startup():
+    """startup hook: fail closed on missing config, prune expired rows.
+
+    check_config exits non-zero before serving if the passcode, bridge
+    token, or publisher key is missing/unreadable -- a half-configured
+    publisher that signs nothing (or auths nobody) is worse than a
+    service that visibly refuses to start.
+    """
     check_config()
     conn = db()
     prune(conn)
