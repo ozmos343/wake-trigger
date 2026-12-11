@@ -32,11 +32,13 @@ FAIL = 0
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    """payload file server for tests; request logging silenced."""
     def log_message(self, *args):
         pass
 
 
 def check(name, cond, detail=""):
+    """record one named assertion; main exits non-zero if any failed."""
     global PASS, FAIL
     if cond:
         PASS += 1
@@ -55,6 +57,12 @@ def now():
 
 
 def sign_obj(obj):
+    """sign an event dict the way the publisher does, return it with signature.
+
+    lets tests craft events the sign cli would refuse (bad host, unknown
+    type, expired) while keeping the signature valid, so each rejection
+    is attributable to the one check under test.
+    """
     sig = H.run_openssl_sign(PRIV, H.canonical_json(obj))
     event = dict(obj)
     event["signature"] = base64.b64encode(sig).decode("ascii")
@@ -62,6 +70,7 @@ def sign_obj(obj):
 
 
 def make_event(job_id, job_type, payload_url, manifest, ts=None, exp=None):
+    """build a signed event with overridable type/url/manifest/timestamps."""
     ts = ts or now()
     exp = exp or (ts + timedelta(seconds=3600))
     obj = {
@@ -76,6 +85,12 @@ def make_event(job_id, job_type, payload_url, manifest, ts=None, exp=None):
 
 
 def verify_event(event, state_dir, record=True):
+    """run harness verify as a subprocess against a temp state dir.
+
+    subprocess, not import: the cli exit code and stdout/stderr contract
+    are part of what is being tested. record=False passes --no-record
+    (replay recording off) for checks that reuse an id.
+    """
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(event, f)
         path = f.name
@@ -92,6 +107,13 @@ def verify_event(event, state_dir, record=True):
 
 
 def main():
+    """run the suite: happy path, every rejection path, hook, worker, config.
+
+    all state in temp dirs; the real spool/state are never touched. the
+    payload is served locally and test.casuconsulto.click is mapped to
+    127.0.0.1 via WAKE_CURL_RESOLVE, so the trusted-host check and the
+    download path are exercised for real instead of mocked.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         # payload server: serve tmp/www on a free port
         www = os.path.join(tmp, "www", "payload")

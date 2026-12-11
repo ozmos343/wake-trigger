@@ -25,6 +25,7 @@ FAIL = 0
 
 
 def check(name, cond, detail=""):
+    """record one named assertion; main exits non-zero if any failed."""
     global PASS, FAIL
     if cond:
         PASS += 1
@@ -35,6 +36,12 @@ def check(name, cond, detail=""):
 
 
 class FakeHub(http.server.BaseHTTPRequestHandler):
+    """local stand-in for the bidipoqo api: pending/claim/result only.
+
+    state is a class attribute swapped per scenario ({events, claims,
+    results}); auth is checked exactly like the real bridge endpoints
+    (Bearer token) so the wrong-token path is real.
+    """
     state = None  # set per test: {"events": [...], "claims": [], "results": []}
 
     def log_message(self, *args):
@@ -76,11 +83,13 @@ class FakeHub(http.server.BaseHTTPRequestHandler):
 
 
 def run_bridge(env):
+    """run bridge.py sync as a subprocess with a controlled environment."""
     return subprocess.run([sys.executable, BRIDGE, "sync"],
                           capture_output=True, text=True, env=env)
 
 
 def write_config(home, token):
+    """write a bridge token config (mode 600) under a temp HOME."""
     cfg_dir = os.path.join(home, ".config", "bidipoqo")
     os.makedirs(cfg_dir, exist_ok=True)
     path = os.path.join(cfg_dir, "bridge.json")
@@ -90,6 +99,12 @@ def write_config(home, token):
 
 
 def main():
+    """run the suite against the fake hub with HOME pointed at a temp dir.
+
+    covers the fail-silent contract (no config, no token, wrong token,
+    locked -- all exit 0 and move nothing) plus the round trip: event
+    pulled+claimed, result posted exactly once across two syncs.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         home = os.path.join(tmp, "home")
         for d in ("hooks/spool/in", "hooks/spool/out", "hooks/state/wake-trigger"):

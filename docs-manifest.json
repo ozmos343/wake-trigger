@@ -1,0 +1,102 @@
+{
+  "code": [
+    {
+      "path": "harness/harness.py",
+      "title": "verifier/extractor + publisher signer (ed25519 via openssl, stdlib only)"
+    },
+    {
+      "path": "harness/worker.py",
+      "title": "script worker: run a verified deploy-wordspace job, error-result freeform"
+    },
+    {
+      "path": "bridge/bridge.py",
+      "title": "vm-side poller: api pending/claim/result <-> local spool, fail-silent"
+    },
+    {
+      "path": "hooks/wake-spool.sh",
+      "title": "hook poll script: claim oldest spool event, wake the worker"
+    },
+    {
+      "path": "service/app.py",
+      "title": "bidipoqo api (fastapi): auth, submit, submit-machine, payload, status, pending, claim, result"
+    },
+    {
+      "path": "connector/bin/bidipoqo.py",
+      "title": "connector cli: submit/publish-context/result/wait/list/health/payload"
+    },
+    {
+      "path": "connector/bin/payload_server.py",
+      "title": "loopback payload/context server for connector-submitted jobs"
+    },
+    {
+      "path": "tests/test-harness.py",
+      "title": "harness + hook + worker tests"
+    },
+    {
+      "path": "tests/test-bridge.py",
+      "title": "bridge tests against a local fake hub"
+    }
+  ],
+  "description": "bidipoqo wake-trigger pub-sub: signed events wake an agent worker through a spool + hook poll; results return through a reply spool / bridge.",
+  "examples": [
+    {
+      "path": "examples/freeform-manifest.json",
+      "title": "freeform manifest example"
+    },
+    {
+      "path": "examples/freeform-payload.json",
+      "title": "freeform payload example"
+    },
+    {
+      "path": "examples/deploy-wordspace-manifest.json",
+      "title": "deploy-wordspace manifest example"
+    },
+    {
+      "path": "examples/deploy-wordspace-payload.json",
+      "title": "deploy-wordspace payload example"
+    }
+  ],
+  "project": "wake-trigger",
+  "prose": [
+    {
+      "path": "README.md",
+      "title": "how-to: layout, install, trusted domain, publish/verify/run, bridge, sharp edges"
+    },
+    {
+      "path": "SPEC.md",
+      "title": "settled v1 architecture: event shape, harness order (the security model), spool layout, job types, key management"
+    },
+    {
+      "path": "hooks/PROMPT.md",
+      "title": "fixed worker instruction registered with the hook: verify first, freeform vs deploy-wordspace, needs/deliver handoff for chat messages the worker cannot send"
+    },
+    {
+      "path": "docs/boundary-map.md",
+      "title": "running record of probing the wake-trigger loop (started 2026-12-09)"
+    },
+    {
+      "path": "docs/multiturn-tool-calling.md",
+      "title": "draft spec: multi-turn workers-as-tools, context by file, done:false/needs chains"
+    },
+    {
+      "path": "docs/worker-tools.md",
+      "title": "worker tool inventory: what the wake-trigger worker can actually call (and cannot, e.g. chat.send_message)"
+    },
+    {
+      "path": "service/README.md",
+      "title": "bidipoqo api ec2 home: mount, endpoints, deploy"
+    },
+    {
+      "path": "connector/CONNECTOR.md",
+      "title": "custom.bidipoqo connector doc: direct local publisher commands"
+    },
+    {
+      "path": "connector/README.md",
+      "title": "connector mirror note: canonical copy lives in ~/workspace/custom-connectors/custom.bidipoqo/"
+    },
+    {
+      "path": "tests/README.md",
+      "title": "test suites: how to run, coverage, curl --resolve payload hosting"
+    }
+  ]
+}
