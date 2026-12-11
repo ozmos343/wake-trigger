@@ -63,27 +63,39 @@ def parse_time(s):
 
 
 def canonical_json(obj):
+    """canonical bytes the signature covers: sorted keys, tight separators, utf-8.
+
+    signer and verifier must produce byte-identical output or every
+    signature fails, so this is the single definition both sides use
+    (service/app.py mirrors it). changing it invalidates all events
+    signed under the old form.
+    """
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def repo_root():
     # harness/harness.py -> repo root is the parent of harness/
+    """repo root derived from this file's location, so key defaults work from any cwd."""
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def default_private_key():
+    """default publisher private key path (keys/publisher-private.pem, never committed)."""
     return os.path.join(repo_root(), "keys", "publisher-private.pem")
 
 
 def default_public_key():
+    """default publisher public key path (keys/publisher-public.pem, committed)."""
     return os.path.join(repo_root(), "keys", "publisher-public.pem")
 
 
 def default_state_dir():
+    """replay state dir: seen-ids lives here, append-only, one id per line."""
     return os.path.expanduser("~/hooks/state/wake-trigger")
 
 
 def default_out_dir():
+    """default spool-in dir: where sign drops events for the hook to claim."""
     return os.path.expanduser("~/hooks/spool/in")
 
 
@@ -133,6 +145,13 @@ def trusted_domain():
 
 
 def host_is_trusted(host, domain=None):
+    """true iff host is the trusted domain or a subdomain of it.
+
+    suffix check with a dot boundary, never a substring/contains check:
+    evilcasuconsulto.click and casuconsulto.click.evil.com must both fail
+    under the default domain. domain=None resolves the configured
+    trusted domain (env, then config file, then default).
+    """
     if not host:
         return False
     host = host.lower().strip(".")
@@ -158,6 +177,13 @@ def check_host_first(payload_url):
 
 
 def run_openssl_sign(private_key, data_bytes):
+    """ed25519-sign data_bytes with the private key via openssl pkeyutl -rawin.
+
+    stdlib has no ed25519, hence the shell-out; pkeyutl needs a file of
+    known size (-in), it cannot sign from stdin, so the message goes
+    through a temp file that is always unlinked. raises RuntimeError on
+    openssl failure. this is the only place the private key is read.
+    """
     with tempfile.NamedTemporaryFile(delete=False) as msg_f:
         msg_f.write(data_bytes)
         msg_path = msg_f.name
@@ -180,6 +206,12 @@ def run_openssl_sign(private_key, data_bytes):
 
 
 def run_openssl_verify(public_key, data_bytes, signature_bytes):
+    """verify an ed25519 signature via openssl pkeyutl -verify -rawin.
+
+    returns (ok, stderr). a bad signature is (False, ...), not an
+    exception: rejection is a normal outcome of verification, and the
+    caller turns it into a clean non-zero exit with no work done.
+    """
     with tempfile.NamedTemporaryFile(delete=False) as msg_f:
         msg_f.write(data_bytes)
         msg_path = msg_f.name
@@ -220,6 +252,12 @@ def download_payload(payload_url):
 
 def load_manifest(arg):
     # path to a json file, or an inline json string
+    """manifest from a json file path, or an inline json string.
+
+    the manifest is the contract (inputs/outputs the job may touch) and
+    lives in the signed event, not the payload, so tampering with it
+    breaks the signature. raises on unreadable/invalid json.
+    """
     if os.path.exists(arg):
         with open(arg, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -227,6 +265,12 @@ def load_manifest(arg):
 
 
 def atomic_write_json(path, obj):
+    """write json via temp file in the same dir, then rename into place.
+
+    every spool write in this system is atomic for the same reason: a
+    poller (hook, bridge, waiting script) must never read a half-written
+    event or result.
+    """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp.%d" % os.getpid()
     with open(tmp, "w", encoding="utf-8") as f:
@@ -236,6 +280,16 @@ def atomic_write_json(path, obj):
 
 
 def cmd_sign(args):
+    """publisher entry point: sign one event and drop it in the spool.
+
+    validates the job type against the closed set and the manifest shape,
+    and runs the host check at sign time too -- the publisher must not
+    sign an untrusted payload url. the signature covers {id, type,
+    timestamp, expires_at, manifest, payload_url}; the payload content
+    itself is not signed, it is trusted by living on a trusted host.
+    prints {"id", "path"} on stdout. returns 0 on success, 2 on any
+    validation/signing failure (nothing written).
+    """
     if args.type not in JOB_TYPES:
         eprint("error: unknown job type: %r (allowed: %s)" % (args.type, sorted(JOB_TYPES)))
         return 2
@@ -292,6 +346,20 @@ def cmd_sign(args):
 
 
 def cmd_verify(args):
+    """verifier entry point: prove an event is authentic, extract its payload.
+
+    the step order is the security model (see module docstring / SPEC.md)
+    and must not be reordered: host check before any download, then
+    download (size-capped), signature, then type/time/expiry/replay.
+    on success the id is recorded in seen-ids (unless --no-record, a
+    test-only escape that bypasses replay protection -- the worker must
+    never pass it) and the verified {id, type, manifest, payload,
+    payload_url} is printed on stdout for the worker. note what this
+    does not do: it does not sandbox the worker. it proves the message
+    came from the key holder; the worker then acts on its own tools.
+    returns 0 on success, 2 for an unreadable/incomplete event file,
+    3 for any verification rejection.
+    """
     try:
         with open(args.event, "r", encoding="utf-8") as f:
             event = json.load(f)
@@ -398,6 +466,12 @@ def cmd_verify(args):
 
 
 def main():
+    """cli entry point: sign | verify subcommands (see module docstring).
+
+    key/state/out-dir defaults are filled in here rather than in the
+    argparse defaults so --help stays honest about them being optional
+    overrides. returns the subcommand's exit code.
+    """
     parser = argparse.ArgumentParser(description="wake-trigger harness: sign + verify")
     sub = parser.add_subparsers(dest="command", required=True)
 

@@ -73,6 +73,11 @@ def fmt_time(dt):
 
 
 def atomic_write_json(path, obj):
+    """write json via temp file in the same dir, then rename into place.
+
+    the result file is what a waiting publisher/bridge polls for; it must
+    never be observable half-written.
+    """
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp.%d" % os.getpid()
     with open(tmp, "w", encoding="utf-8") as f:
@@ -82,6 +87,13 @@ def atomic_write_json(path, obj):
 
 
 def result(job_id, job_type, started, status, summary, details, extra_outputs):
+    """build the official result object written to spool/out/<id>.json.
+
+    shape is fixed by SPEC.md: {id, type, status, started_at,
+    finished_at, summary, details, extra_outputs}. status is ok|error;
+    on error, summary is the error message and details carries the
+    reason. extra_outputs lists files written beyond the official result.
+    """
     return {
         "id": job_id,
         "type": job_type,
@@ -110,6 +122,13 @@ def run_freeform(verified, dry_run):
 
 
 def deploy_command(payload):
+    """deploy argv for a deploy-wordspace payload.
+
+    payload export_path, when given, is passed to the deploy script;
+    without one the script reuses the current deploy copy. the artifact
+    export itself is an agent step (no cli), so this script never
+    produces a fresh export on its own.
+    """
     export_path = (payload or {}).get("export_path")
     if export_path:
         return [DEPLOY_SCRIPT, os.path.expanduser(export_path)]
@@ -117,6 +136,14 @@ def deploy_command(payload):
 
 
 def run_deploy_wordspace(verified, dry_run):
+    """run the configured deploy script; return (status, summary, details).
+
+    dry_run only checks that the script exists/is executable and the
+    deploy dir has the expected files -- it deploys nothing, which is
+    what makes it safe for the agent worker to probe with. a real run
+    trusts the deploy script's own live verification (it curl-checks the
+    site) and reports the output tail, capped so results stay small.
+    """
     payload = verified.get("payload") or {}
     cmd = deploy_command(payload)
     if dry_run:
@@ -138,6 +165,16 @@ def run_deploy_wordspace(verified, dry_run):
 
 
 def main():
+    """cli entry point: verified json in (stdin or --verified-json), result out.
+
+    input must be harness verify output, not a raw event: this script
+    does no verification of its own and must never be fed unverified
+    input. freeform jobs get an error result here by design (agent
+    worker only, see run_freeform); deploy-wordspace runs the deploy.
+    unknown types and worker exceptions still produce an error result
+    file -- a job must never vanish without a result. prints
+    {"id", "status", "path"}; exit 0 iff status is ok.
+    """
     parser = argparse.ArgumentParser(description="wake-trigger worker: run a verified job")
     parser.add_argument("--verified-json", default="-",
                         help="path to harness verify output, or - for stdin")
