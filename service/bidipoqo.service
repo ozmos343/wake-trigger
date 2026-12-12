@@ -21,7 +21,13 @@ EnvironmentFile=-/home/ubuntu/bidipoqo/.env
 # listener port makes it proxy plaintext http back into its own tls
 # listener, which answers 400 "client sent an http request to an
 # https server" (hit dec 9, 2026, fixed the same day).
-ExecStart=/home/ubuntu/bidipoqo/venv/bin/uvicorn app:app --host 127.0.0.1 --port 8004
+# --timeout-graceful-shutdown 5: the bridge sse stream
+# (/api/bidipoqo/bridge/events, push phase 1) is a deliberately
+# long-lived connection; without a graceful cap, uvicorn waits on
+# it at stop and every restart hangs ~90s until systemd hard-kills
+# (measured dec 11, 2026). 5s lets in-flight requests finish, then
+# the stream closes and the bridge daemon reconnects + refetches.
+ExecStart=/home/ubuntu/bidipoqo/venv/bin/uvicorn app:app --host 127.0.0.1 --port 8004 --timeout-graceful-shutdown 5
 Restart=on-failure
 RestartSec=5
 
