@@ -19,8 +19,10 @@ verify order is the security model, do not reorder:
   3. verify the ed25519 signature over canonical json of
      {id, type, timestamp, expires_at, manifest, payload_url}.
   4. check id / timestamp / expiry / replay (seen-ids list), that
-     the manifest inputs/outputs are lists, and that manifest.origin,
-     when present, is a well-formed origin string (see valid_origin).
+     the manifest inputs/outputs are lists, that manifest.origin,
+     when present, is a well-formed origin string (see valid_origin),
+     and that manifest.chain, when present, is well-formed chain
+     linkage (see valid_chain).
   5. print verified {id, type, manifest, payload, payload_url} on stdout.
 """
 
@@ -61,6 +63,54 @@ def valid_origin(value):
     is declared, not silently mangled.
     """
     return isinstance(value, str) and bool(ORIGIN_RE.match(value))
+
+
+# manifest.chain: multi-turn linkage (dec 11, 2026 -- chaining is a
+# bidipoqo service feature, not a consumer convention). every turn of
+# a chain carries the same chain id (the original job's id, so the
+# consumer polls one handle), its turn number, the previous turn's job
+# id, and the chain policy resolved at creation (turn cap + total
+# deadline). signed with the manifest, so linkage cannot be rewritten
+# after signing. optional: a job without it is a legacy single-turn
+# job and reads as turn 1 of a chain named by its own id.
+CHAIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+CHAIN_KEYS = {"id", "turn", "parent_id", "turn_cap", "started_at", "deadline_at"}
+
+
+def valid_chain(value):
+    """true iff value is a well-formed manifest.chain object.
+
+    required: id (the original job id) and turn (int >= 1). optional:
+    parent_id (previous turn's job id, null on turn 1), turn_cap
+    (int >= 1), started_at / deadline_at (iso 8601). unknown keys are
+    rejected: chain is linkage metadata, not a payload channel. the
+    same rule is enforced at sign and verify, and mirrored where the
+    service/connector stamp chain into a manifest.
+    """
+    if not isinstance(value, dict) or not set(value) <= CHAIN_KEYS:
+        return False
+    if not isinstance(value.get("id"), str) or not CHAIN_ID_RE.match(value["id"]):
+        return False
+    turn = value.get("turn")
+    if not isinstance(turn, int) or isinstance(turn, bool) or not 1 <= turn <= 1000:
+        return False
+    parent = value.get("parent_id")
+    if parent is not None and not (isinstance(parent, str) and CHAIN_ID_RE.match(parent)):
+        return False
+    cap = value.get("turn_cap")
+    if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool)
+                            or not 1 <= cap <= 1000):
+        return False
+    for field in ("started_at", "deadline_at"):
+        stamp = value.get(field)
+        if stamp is not None:
+            if not isinstance(stamp, str):
+                return False
+            try:
+                parse_time(stamp)
+            except Exception:
+                return False
+    return True
 
 
 def eprint(*args):
@@ -327,6 +377,9 @@ def cmd_sign(args):
     if "origin" in manifest and not valid_origin(manifest["origin"]):
         eprint("error: manifest origin must be 1-64 chars of [A-Za-z0-9._-]")
         return 2
+    if "chain" in manifest and not valid_chain(manifest["chain"]):
+        eprint("error: manifest chain must be {id, turn, parent_id?, turn_cap?, started_at?, deadline_at?}")
+        return 2
 
     # host check at sign time too — the publisher should not sign an
     # untrusted url. tests that need a bad-host event craft it by hand.
@@ -462,6 +515,9 @@ def cmd_verify(args):
         return 3
     if "origin" in event["manifest"] and not valid_origin(event["manifest"]["origin"]):
         eprint("error: manifest origin must be 1-64 chars of [A-Za-z0-9._-]")
+        return 3
+    if "chain" in event["manifest"] and not valid_chain(event["manifest"]["chain"]):
+        eprint("error: manifest chain must be {id, turn, parent_id?, turn_cap?, started_at?, deadline_at?}")
         return 3
 
     state_dir = os.path.expanduser(args.state_dir)

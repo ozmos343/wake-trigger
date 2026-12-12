@@ -475,6 +475,55 @@ def main():
         check("sign cli refuses malformed manifest.origin",
               r.returncode == 2 and "origin" in r.stderr, r.stderr.strip())
 
+        # 16. manifest.chain: multi-turn linkage signed with the
+        # manifest. well-formed chain verifies and round-trips;
+        # malformed chain is rejected at verify even hand-signed, and
+        # the sign cli refuses to sign one.
+        chain = {"id": "bp-20261212-010000-abc123", "turn": 2,
+                 "parent_id": "bp-20261212-010000-abc123", "turn_cap": 3,
+                 "started_at": "2026-12-12T01:00:00Z",
+                 "deadline_at": "2026-12-12T02:00:00Z"}
+        ev = make_event("wt-test-024", "freeform", payload_url,
+                        dict(manifest, origin="hardchats", chain=chain))
+        r = verify_event(ev, state, record=False)
+        got_chain = None
+        if r.returncode == 0:
+            try:
+                got_chain = json.loads(r.stdout)["manifest"].get("chain")
+            except Exception:
+                pass
+        check("manifest.chain verifies and round-trips",
+              r.returncode == 0 and got_chain == chain, r.stderr.strip())
+        bad_chains = [
+            "not-a-dict", {}, {"id": "bp-x"}, {"turn": 1},
+            {"id": "bad id!", "turn": 1}, {"id": "bp-x", "turn": 0},
+            {"id": "bp-x", "turn": True}, {"id": "bp-x", "turn": "2"},
+            {"id": "bp-x", "turn": 1, "turn_cap": 0},
+            {"id": "bp-x", "turn": 1, "parent_id": "bad id!"},
+            {"id": "bp-x", "turn": 1, "deadline_at": "not-a-time"},
+            {"id": "bp-x", "turn": 1, "extra": "payload smuggling"},
+        ]
+        for bad_chain in bad_chains:
+            ev = make_event("wt-test-025", "freeform", payload_url,
+                            dict(manifest, chain=bad_chain))
+            r = verify_event(ev, state, record=False)
+            check("reject malformed manifest.chain %r" % (bad_chain,),
+                  r.returncode == 3 and "chain" in r.stderr, r.stderr.strip())
+        check("valid_chain minimal + turn-1 shapes",
+              H.valid_chain({"id": "bp-x", "turn": 1})
+              and H.valid_chain({"id": "bp-x", "turn": 1, "parent_id": None})
+              and not H.valid_chain(None))
+        bad_chain_path = os.path.join(tmp, "bad-chain-manifest.json")
+        with open(bad_chain_path, "w") as f:
+            json.dump(dict(manifest, chain={"id": "bp-x", "turn": 0}), f)
+        r = subprocess.run(
+            [sys.executable, HARNESS, "sign", "--type", "freeform",
+             "--manifest", bad_chain_path, "--payload-url", payload_url,
+             "--private-key", PRIV, "--out-dir", os.path.join(tmp, "spool")],
+            capture_output=True, text=True, env=os.environ.copy())
+        check("sign cli refuses malformed manifest.chain",
+              r.returncode == 2 and "chain" in r.stderr, r.stderr.strip())
+
         httpd.shutdown()
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
