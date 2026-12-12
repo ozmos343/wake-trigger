@@ -25,11 +25,15 @@ endpoint stores by id without requiring a prior event).
 commands:
   submit --text "..." [--type freeform|deploy-wordspace]
          [--export-path <path>] [--ttl-seconds 3600] [--input <url> ...]
+         [--origin <label>]
                                                 sign + spool a job
                                                 (default type freeform;
                                                 deploy-wordspace payload
                                                 is {"export_path": ...}
-                                                or {})
+                                                or {}; origin is the
+                                                declared submitter label
+                                                signed into the manifest,
+                                                default "connector")
   publish-context --name <name>.json --file <path>
                                                 publish a context file for
                                                 follow-up manifests
@@ -209,10 +213,13 @@ def cmd_publish_context(name, file_path):
 
 
 JOB_TYPES = {"freeform", "deploy-wordspace"}
+# manifest.origin rule, mirrored in harness.valid_origin.
+ORIGIN_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+DEFAULT_ORIGIN = "connector"
 
 
 def cmd_submit(text, ttl_seconds, extra_inputs, text_file=None,
-               job_type="freeform", export_path=None):
+               job_type="freeform", export_path=None, origin=DEFAULT_ORIGIN):
     """submit: sign and spool one job as a direct local publisher.
 
     writes the payload ({"message": text} for freeform, {"export_path"}
@@ -221,10 +228,16 @@ def cmd_submit(text, ttl_seconds, extra_inputs, text_file=None,
     key itself. the event lands straight in spool/in for the hook; no
     web api, no passcode (that gates the web ui, not the main agent).
     extra_inputs are appended to the manifest inputs (e.g. context urls
-    from publish-context). prints {id, type, payload_url}.
+    from publish-context). origin is the declared submitter label
+    signed into the manifest (default "connector"; pass --origin to
+    attribute the job to a specific caller). self-reported, for
+    tracking, not auth. prints {id, type, origin, payload_url}.
     """
     if job_type not in JOB_TYPES:
         eprint("error: --type must be one of %s" % sorted(JOB_TYPES))
+        return 2
+    if not isinstance(origin, str) or not ORIGIN_RE.match(origin):
+        eprint("error: --origin must be 1-64 chars of [A-Za-z0-9._-]")
         return 2
     if job_type == "deploy-wordspace":
         payload = {"export_path": export_path} if export_path else {}
@@ -253,7 +266,8 @@ def cmd_submit(text, ttl_seconds, extra_inputs, text_file=None,
         payload = {"message": text}
     atomic_write_json(os.path.join(PAYLOAD_DIR, job_id + ".json"), payload)
     manifest = {"inputs": [url] + list(extra_inputs),
-                "outputs": ["~/hooks/spool/out/%s.json" % job_id]}
+                "outputs": ["~/hooks/spool/out/%s.json" % job_id],
+                "origin": origin}
     cmd = [sys.executable, HARNESS, "sign",
            "--type", job_type,
            "--id", job_id,
@@ -265,7 +279,7 @@ def cmd_submit(text, ttl_seconds, extra_inputs, text_file=None,
     if result.returncode != 0:
         eprint("error: harness sign failed: %s" % result.stderr.strip())
         return 1
-    print(json.dumps({"id": job_id, "type": job_type,
+    print(json.dumps({"id": job_id, "type": job_type, "origin": origin,
                       "payload_url": url}, sort_keys=True))
     return 0
 
@@ -442,7 +456,7 @@ def main():
     args = sys.argv[2:]
     if cmd == "submit":
         opts = parse_opts(args, {"--text", "--ttl-seconds", "--text-file",
-                                 "--type", "--export-path"})
+                                 "--type", "--export-path", "--origin"})
         extra_inputs = [args[i + 1] for i, a in enumerate(args)
                         if a == "--input" and i + 1 < len(args)]
         try:
@@ -453,7 +467,8 @@ def main():
         return cmd_submit(opts.get("--text"), ttl, extra_inputs,
                           opts.get("--text-file"),
                           job_type=opts.get("--type", "freeform"),
-                          export_path=opts.get("--export-path"))
+                          export_path=opts.get("--export-path"),
+                          origin=opts.get("--origin", DEFAULT_ORIGIN))
     if cmd == "publish-context":
         opts = parse_opts(args, {"--name", "--file"})
         return cmd_publish_context(opts.get("--name"), opts.get("--file"))

@@ -141,6 +141,17 @@ python3 ~/workspace/custom-connectors/custom.bidipoqo/bin/bidipoqo.py submit --t
   has no such cap, which is what lets the loop probe payloads over
   the cap.
 
+- `--origin <label>` (default `connector`) declares who submitted
+  the job. it is signed into the manifest as `manifest.origin`, so
+  the job can be attributed from the spool, the result, and the
+  worker's report. self-reported, for tracking/debugging, not an
+  auth signal. must be 1-64 chars of `[A-Za-z0-9._-]`; a malformed
+  origin is refused before anything is signed. pass a specific
+  label when submitting on behalf of a particular caller or chat.
+  the web api accepts the same declaration as an `origin` field on
+  `/submit` and `/submit-machine`; jobs with no declared origin
+  read as `unknown`.
+
 ## submit a deploy-wordspace job
 
 - `submit` takes a `--type` flag (default `freeform`). for
