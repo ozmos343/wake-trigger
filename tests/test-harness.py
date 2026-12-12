@@ -235,6 +235,9 @@ def main():
         env["HOME"] = home
         env["HATCH_HOOK_RUNTIME"] = RUNTIME
         env["HATCH_HOOK_DRY_RUN"] = "1"
+        # single-pass: the blocking wait would hold the empty-spool
+        # live run for the full 240s block budget
+        env["WAKE_POLL_BLOCK_SECONDS"] = "0"
         r = subprocess.run(["bash", HOOK], capture_output=True, text=True, env=env)
         check("hook dry run stays silent and keeps the file",
               "HATCH_HOOK_RESULT" in r.stdout and '"decision":"silent"' in r.stdout
@@ -251,6 +254,82 @@ def main():
         r = subprocess.run(["bash", HOOK], capture_output=True, text=True, env=env)
         check("hook with empty spool stays silent",
               '"decision":"silent"' in r.stdout, r.stdout.strip())
+
+        # 9b. bridge daemon supervisor + reconciliation cadence.
+        # stub bridge.py under the temp home: daemon writes its
+        # pidfile and sleeps, sync drops a marker. chain-scan.py is
+        # absent under the temp home, which the hook swallows.
+        home2 = os.path.join(tmp, "home2")
+        for d in ("hooks/spool/in", "hooks/spool/processing", "hooks/spool/out",
+                  "hooks/state/wake-trigger", ".config/bidipoqo",
+                  "workspace/wake-trigger/bridge"):
+            os.makedirs(os.path.join(home2, d))
+        with open(os.path.join(home2, ".config/bidipoqo/bridge.json"), "w") as f:
+            json.dump({"token": "test"}, f)
+        stub = os.path.join(home2, "workspace/wake-trigger/bridge/bridge.py")
+        with open(stub, "w") as f:
+            f.write(
+                "import os, sys, time\n"
+                "state = os.path.expanduser('~/hooks/state/wake-trigger')\n"
+                "if sys.argv[1:] == ['daemon']:\n"
+                "    with open(os.path.join(state, 'bridge-daemon.pid'), 'w') as fh:\n"
+                "        fh.write(str(os.getpid()) + '\\n')\n"
+                "    time.sleep(60)\n"
+                "elif sys.argv[1:] == ['sync']:\n"
+                "    open(os.path.join(state, 'sync-marker'), 'w').close()\n"
+            )
+        env2 = os.environ.copy()
+        env2["HOME"] = home2
+        env2["HATCH_HOOK_RUNTIME"] = RUNTIME
+        env2["WAKE_POLL_BLOCK_SECONDS"] = "0"
+        state2 = os.path.join(home2, "hooks/state/wake-trigger")
+        pidfile2 = os.path.join(state2, "bridge-daemon.pid")
+        marker2 = os.path.join(state2, "sync-marker")
+        # dry run: no daemon start, no sync, no state writes
+        env2["HATCH_HOOK_DRY_RUN"] = "1"
+        r = subprocess.run(["bash", HOOK], capture_output=True, text=True, env=env2)
+        check("hook dry run: no daemon start, no sync marker",
+              '"decision":"silent"' in r.stdout
+              and not os.path.exists(pidfile2)
+              and not os.path.exists(marker2),
+              r.stdout.strip() + r.stderr.strip())
+        # live empty spool: supervisor starts the daemon; healthy +
+        # no last-sync stamp yet, so reconciliation sync runs once
+        env2["HATCH_HOOK_DRY_RUN"] = "0"
+        r = subprocess.run(["bash", HOOK], capture_output=True, text=True, env=env2)
+        daemon_pid = None
+        if os.path.exists(pidfile2):
+            with open(pidfile2) as f:
+                daemon_pid = int(f.read().strip())
+        check("supervisor starts bridge daemon, first sync runs",
+              '"decision":"silent"' in r.stdout
+              and daemon_pid is not None
+              and os.path.exists(marker2),
+              r.stdout.strip() + r.stderr.strip())
+        # healthy daemon + fresh stamp: sync skipped
+        os.unlink(marker2)
+        r = subprocess.run(["bash", HOOK], capture_output=True, text=True, env=env2)
+        check("healthy daemon + fresh sync: reconciliation skipped",
+              '"decision":"silent"' in r.stdout
+              and not os.path.exists(marker2),
+              r.stdout.strip() + r.stderr.strip())
+        # stale stamp: reconciliation runs again
+        with open(os.path.join(state2, "bridge-last-sync"), "w") as f:
+            f.write("1\n")
+        r = subprocess.run(["bash", HOOK], capture_output=True, text=True, env=env2)
+        check("stale sync stamp: reconciliation runs",
+              os.path.exists(marker2), r.stdout.strip() + r.stderr.strip())
+        # kill switch off-file: daemon not restarted, sync every pass
+        if daemon_pid is not None:
+            os.kill(daemon_pid, 9)
+        with open(os.path.join(state2, "bridge-daemon.off"), "w") as f:
+            f.write("off\n")
+        os.unlink(marker2)
+        r = subprocess.run(["bash", HOOK], capture_output=True, text=True, env=env2)
+        check("kill switch: no restart, sync covers the pass",
+              '"decision":"silent"' in r.stdout
+              and os.path.exists(marker2),
+              r.stdout.strip() + r.stderr.strip())
 
         # 10. worker: freeform must NOT run through the script worker.
         # the script writes an error result explaining freeform jobs
