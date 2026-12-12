@@ -10,9 +10,17 @@ ever has to poll local files.
 
   sync: GET /api/bidipoqo/pending, atomic-write each event to
         ~/hooks/spool/in/<id>.json, then POST /api/bidipoqo/claim {id}.
-        then scan ~/hooks/spool/out/ for result files not yet in
-        ~/hooks/state/wake-trigger/bridge-uploaded and POST each to
-        /api/bidipoqo/result {id, result}, marking it uploaded on success.
+        report chain turns claimed locally (spool/processing events
+        carrying manifest.chain) to /api/bidipoqo/chain-turn once per
+        job id, so /status reads working while a continuation runs.
+        then scan ~/hooks/spool/out/ for result files whose content
+        hash differs from ~/hooks/state/wake-trigger/bridge-uploaded
+        and POST each to /api/bidipoqo/result {id, result, chain?,
+        origin?}, recording the hash on success. hash-based re-post is
+        the chaining fix: a chain turn's result can be updated, and
+        exactly-once-per-id would silently drop chain progress. chain
+        metadata is read off the signed processing event, mechanical,
+        not worker-dependent.
 
 python3 stdlib only (urllib, fcntl). no deps, no secrets in the script:
 the bridge token comes only from ~/.config/bidipoqo/bridge.json
@@ -29,6 +37,7 @@ env (test only): BRIDGE_BASE_URL overrides the api origin, e.g.
 http://127.0.0.1:PORT against a local fake server.
 """
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -42,6 +51,8 @@ CONFIG_PATH = "~/.config/bidipoqo/bridge.json"
 STATE_DIR = "~/hooks/state/wake-trigger"
 LOCK_FILE = "~/hooks/state/wake-trigger/bridge.lock"
 UPLOADED_FILE = "~/hooks/state/wake-trigger/bridge-uploaded"
+CHAIN_REPORTED_FILE = "~/hooks/state/wake-trigger/bridge-chain-reported"
+SPOOL_PROCESSING = "~/hooks/spool/processing"
 SPOOL_IN = "~/hooks/spool/in"
 SPOOL_OUT = "~/hooks/spool/out"
 REQUEST_TIMEOUT = 5
@@ -118,17 +129,67 @@ def atomic_write_json(path, obj):
 
 
 def load_uploaded(path):
-    """result ids already pushed to the api (append-only state file).
+    """result id -> content hash already pushed to the api.
 
-    this is the bridge's only dedupe for results: an id in this set is
-    never re-posted, so a result reaches the api exactly once even
-    though spool/out keeps the file.
+    state lines are "<id> <sha256>". legacy lines are a bare id
+    (exactly-once era): the hash is unknown, recorded as None, and
+    the sync migrates them by recording the current file hash
+    without re-posting -- existing results stay exactly-once, and
+    only a later content change re-posts.
     """
-    uploaded = set()
+    uploaded = {}
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
-            uploaded = {line.strip() for line in f if line.strip()}
+            for line in f:
+                parts = line.split()
+                if not parts:
+                    continue
+                uploaded[parts[0]] = parts[1] if len(parts) > 1 else None
     return uploaded
+
+
+def save_uploaded(path, uploaded):
+    """rewrite the uploaded state atomically (id + hash per line)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        for result_id in sorted(uploaded):
+            digest = uploaded[result_id]
+            f.write("%s %s\n" % (result_id, digest) if digest
+                    else result_id + "\n")
+    os.replace(tmp, path)
+
+
+def load_id_set(path):
+    """append-only id set state file (chain-turn reports)."""
+    ids = set()
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            ids = {line.strip() for line in f if line.strip()}
+    return ids
+
+
+def event_chain_metadata(spool_processing, job_id):
+    """{chain, origin} from the signed processing event, or {}.
+
+    the manifest is signature-covered, so linkage read from it is
+    mechanical fact, not worker self-report. a missing/malformed
+    event yields {} and the result posts without metadata (the api
+    falls back to result.details.chain).
+    """
+    path = os.path.join(spool_processing, job_id + ".json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            event = json.load(f)
+        manifest = event.get("manifest") or {}
+        meta = {}
+        if isinstance(manifest.get("chain"), dict):
+            meta["chain"] = manifest["chain"]
+        if isinstance(manifest.get("origin"), str):
+            meta["origin"] = manifest["origin"]
+        return meta
+    except Exception:
+        return {}
 
 
 def cmd_sync():
@@ -233,30 +294,87 @@ def _sync(token, deadline):
         eprint("bridge: pending sync failed: %s" % exc)
         return 0
 
-    # 2. push results not yet uploaded.
+    # 2. report chain turns claimed locally, once per job id, so
+    # /status reads working while a continuation turn runs instead of
+    # waiting-on-needs on the previous turn's result.
+    try:
+        spool_processing = os.path.expanduser(SPOOL_PROCESSING)
+        reported_path = os.path.expanduser(CHAIN_REPORTED_FILE)
+        reported = load_id_set(reported_path)
+        if os.path.isdir(spool_processing):
+            for name in sorted(os.listdir(spool_processing)):
+                if remaining() <= 0:
+                    break
+                if not name.endswith(".json") or ".tmp." in name:
+                    continue
+                job_id = name[:-len(".json")]
+                if not SAFE_ID.match(job_id) or job_id in reported:
+                    continue
+                meta = event_chain_metadata(spool_processing, job_id)
+                if "chain" not in meta:
+                    continue
+                try:
+                    status, _body = http_json(
+                        "POST", base + "/api/bidipoqo/chain-turn", token,
+                        dict({"id": job_id}, **meta),
+                        timeout=min(REQUEST_TIMEOUT, remaining()))
+                except Exception as exc:
+                    eprint("bridge: chain-turn report failed for %s: %s"
+                           % (job_id, exc))
+                    continue
+                if status != 200:
+                    eprint("bridge: chain-turn report for %s returned %d"
+                           % (job_id, status))
+                    continue
+                try:
+                    os.makedirs(state_dir, exist_ok=True)
+                    with open(reported_path, "a", encoding="utf-8") as f:
+                        f.write(job_id + "\n")
+                    reported.add(job_id)
+                except OSError as exc:
+                    eprint("bridge: cannot record chain report for %s: %s"
+                           % (job_id, exc))
+    except Exception as exc:
+        eprint("bridge: chain-turn sync failed: %s" % exc)
+
+    # 3. push results whose content changed since last upload.
     try:
         uploaded = load_uploaded(uploaded_path)
         if not os.path.isdir(spool_out):
             return 0
+        dirty_state = False
         for name in sorted(os.listdir(spool_out)):
             if remaining() <= 0:
                 break
             if not name.endswith(".json") or ".tmp." in name:
                 continue
             result_id = name[:-len(".json")]
-            if not SAFE_ID.match(result_id) or result_id in uploaded:
+            if not SAFE_ID.match(result_id):
                 continue
             path = os.path.join(spool_out, name)
             try:
-                with open(path, "r", encoding="utf-8") as f:
-                    result = json.load(f)
+                with open(path, "rb") as f:
+                    raw = f.read()
+                digest = hashlib.sha256(raw).hexdigest()
+                result = json.loads(raw.decode("utf-8"))
             except Exception as exc:
                 eprint("bridge: cannot read result %s: %s" % (name, exc))
                 continue
+            known = uploaded.get(result_id, False)
+            if known == digest:
+                continue
+            if known is None:
+                # legacy exactly-once line: migrate by recording the
+                # current hash without re-posting.
+                uploaded[result_id] = digest
+                dirty_state = True
+                continue
+            meta = event_chain_metadata(
+                os.path.expanduser(SPOOL_PROCESSING), result_id)
             try:
                 status, _body = http_json(
                     "POST", base + "/api/bidipoqo/result", token,
-                    {"id": result_id, "result": result},
+                    dict({"id": result_id, "result": result}, **meta),
                     timeout=min(REQUEST_TIMEOUT, remaining()))
             except Exception as exc:
                 eprint("bridge: result upload failed for %s: %s" % (result_id, exc))
@@ -264,13 +382,13 @@ def _sync(token, deadline):
             if status != 200:
                 eprint("bridge: result upload for %s returned %d" % (result_id, status))
                 continue
+            uploaded[result_id] = digest
+            dirty_state = True
+        if dirty_state:
             try:
-                os.makedirs(state_dir, exist_ok=True)
-                with open(uploaded_path, "a", encoding="utf-8") as f:
-                    f.write(result_id + "\n")
-                uploaded.add(result_id)
+                save_uploaded(uploaded_path, uploaded)
             except OSError as exc:
-                eprint("bridge: cannot record upload for %s: %s" % (result_id, exc))
+                eprint("bridge: cannot record uploads: %s" % exc)
     except Exception as exc:
         eprint("bridge: result sync failed: %s" % exc)
     return 0

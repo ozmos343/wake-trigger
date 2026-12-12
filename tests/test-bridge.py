@@ -76,6 +76,9 @@ class FakeHub(http.server.BaseHTTPRequestHandler):
         if self.path == "/api/bidipoqo/claim":
             self.state["claims"].append(body.get("id"))
             return self._send(200, {"ok": True})
+        if self.path == "/api/bidipoqo/chain-turn":
+            self.state["chain_turns"].append(body)
+            return self._send(200, {"ok": True})
         if self.path == "/api/bidipoqo/result":
             self.state["results"].append(body)
             return self._send(200, {"ok": True})
@@ -107,9 +110,10 @@ def main():
     """
     with tempfile.TemporaryDirectory() as tmp:
         home = os.path.join(tmp, "home")
-        for d in ("hooks/spool/in", "hooks/spool/out", "hooks/state/wake-trigger"):
+        for d in ("hooks/spool/in", "hooks/spool/out", "hooks/spool/processing",
+                  "hooks/state/wake-trigger"):
             os.makedirs(os.path.join(home, d))
-        state = {"events": [], "claims": [], "results": []}
+        state = {"events": [], "claims": [], "results": [], "chain_turns": []}
         FakeHub.state = state
         httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeHub)
         port = httpd.server_address[1]
@@ -182,6 +186,78 @@ def main():
         r = run_bridge(base_env)
         check("result upload: second sync does not re-post",
               r.returncode == 0 and len(state["results"]) == 1,
+              r.stdout + r.stderr)
+
+        # 5b. changed result content re-posts (chain progress); the
+        # hash state then dedupes the new content too
+        result2 = dict(result, summary="done: updated turn result",
+                       details={"done": True, "answer": "v2"})
+        with open(os.path.join(home, "hooks/spool/out/wt-bridge-001.json"), "w") as f:
+            json.dump(result2, f)
+        r = run_bridge(base_env)
+        check("changed result: re-posted on hash change",
+              r.returncode == 0 and len(state["results"]) == 2
+              and state["results"][1].get("result") == result2,
+              r.stdout + r.stderr)
+        r = run_bridge(base_env)
+        check("changed result: new content deduped after re-post",
+              r.returncode == 0 and len(state["results"]) == 2,
+              r.stdout + r.stderr)
+
+        # 5c. legacy uploaded line (bare id) migrates without re-post,
+        # then a later change still re-posts
+        legacy = {"id": "wt-bridge-legacy", "type": "freeform",
+                  "status": "ok", "summary": "old", "details": {},
+                  "extra_outputs": []}
+        with open(os.path.join(home, "hooks/spool/out/wt-bridge-legacy.json"), "w") as f:
+            json.dump(legacy, f)
+        with open(uploaded_path, "a") as f:
+            f.write("wt-bridge-legacy\n")
+        before = len(state["results"])
+        r = run_bridge(base_env)
+        check("legacy uploaded id: migrated, not re-posted",
+              r.returncode == 0 and len(state["results"]) == before,
+              r.stdout + r.stderr)
+        legacy2 = dict(legacy, summary="old but updated")
+        with open(os.path.join(home, "hooks/spool/out/wt-bridge-legacy.json"), "w") as f:
+            json.dump(legacy2, f)
+        r = run_bridge(base_env)
+        check("legacy uploaded id: later change re-posts",
+              r.returncode == 0 and len(state["results"]) == before + 1
+              and state["results"][-1].get("result") == legacy2,
+              r.stdout + r.stderr)
+
+        # 5d. chain metadata enriched from the signed processing
+        # event; chain turn reported once
+        chain = {"id": "bp-20261212-010000-abc123", "turn": 2,
+                 "parent_id": "bp-20261212-010000-abc123", "turn_cap": 3}
+        with open(os.path.join(
+                home, "hooks/spool/processing/bp-20261212-020000-def456.json"), "w") as f:
+            json.dump({"id": "bp-20261212-020000-def456", "type": "freeform",
+                       "manifest": {"inputs": [], "outputs": [],
+                                    "origin": "hardchats", "chain": chain}}, f)
+        r = run_bridge(base_env)
+        check("chain turn reported with chain + origin",
+              r.returncode == 0 and len(state["chain_turns"]) == 1
+              and state["chain_turns"][0].get("chain") == chain
+              and state["chain_turns"][0].get("origin") == "hardchats",
+              r.stdout + r.stderr)
+        r = run_bridge(base_env)
+        check("chain turn report deduped",
+              r.returncode == 0 and len(state["chain_turns"]) == 1,
+              r.stdout + r.stderr)
+        cont_result = {"id": "bp-20261212-020000-def456", "type": "freeform",
+                       "status": "ok", "summary": "done",
+                       "details": {"done": True, "answer": "final"},
+                       "extra_outputs": []}
+        with open(os.path.join(
+                home, "hooks/spool/out/bp-20261212-020000-def456.json"), "w") as f:
+            json.dump(cont_result, f)
+        r = run_bridge(base_env)
+        check("result post enriched with chain + origin from event",
+              r.returncode == 0
+              and state["results"][-1].get("chain") == chain
+              and state["results"][-1].get("origin") == "hardchats",
               r.stdout + r.stderr)
 
         # 6. locked: another sync holds the flock, this one skips cleanly
