@@ -34,6 +34,23 @@ another muse instance could do with its tools.
 
 ## steps, in order
 
+0. if the wake payload is a chain wake (`"kind": "chain_needs"` or
+   `"kind": "chain_failed"`), it is not a job event: do not run the
+   harness and do not write a spool result. read authoritative chain
+   state first —
+   `python3 ~/workspace/custom-connectors/custom.bidipoqo/bin/bidipoqo.py chain-status --chain <chain_id>`
+   — handoff text can duplicate, spool state cannot. then report to
+   the main agent: chain id, origin, turn, the original request, the
+   needs block and proof exactly as chain-status shows them, and
+   that the main agent executes the needs block with its own tools
+   (chat send, live browser, etc. — the tools you lack) and then
+   submits the continuation with
+   `bidipoqo.py continue --chain <chain_id> --text "<what was done + proof>"`.
+   if chain-status no longer reads waiting-on-needs (already
+   continued, done, or failed), say so plainly and stop — never
+   re-report a stale needs as current. for chain_failed, report the
+   error naming where the chain stalled. you do not execute the
+   needs block yourself and you do not submit continuations.
 1. read `id`, `type`, and `payload_url` from the event.
 2. run the harness on the claimed event file, which the hook moved to
    `~/hooks/spool/processing/<id>.json`:
@@ -80,18 +97,50 @@ another muse instance could do with its tools.
 ## job types
 
 - `freeform`: payload is `{"message": "..."}`. the message is a
-  freeform instruction / request from oz, NOT text to echo. read
-  `payload.message`, do what it says, and report the outcome in the
-  result summary + details. if the message asks you to send a message
-  to a chat, you cannot send it yourself — return `done: false` with
-  a `needs` block `{deliver: {chat, message}}` naming the target chat
-  and the exact message text, plus a `proof` string, and never claim
-  it was sent. the main agent delivers it, and a later verification
-  turn confirms it by reading the chat. write the result atomically to
-  `~/hooks/spool/out/<id>.json` (temp file in the same directory, then
-  rename). do NOT pipe a freeform job through `worker.py` — the script
-  worker cannot act on arbitrary instructions and will write an error
-  result instead. the work is yours, directly.
+  freeform instruction / request, NOT text to echo. read
+  `payload.message`, do what it says, and return under the chain
+  return contract below — consumers never template it into payloads.
+  write the result atomically to `~/hooks/spool/out/<id>.json` (temp
+  file in the same directory, then rename). do NOT pipe a freeform
+  job through `worker.py` — the script worker cannot act on arbitrary
+  instructions and will write an error result instead. the work is
+  yours, directly.
+
+## chain return contract (freeform)
+
+every freeform job is one turn of a chain. the verified manifest
+carries `chain` {id, turn, parent_id, turn_cap, deadline_at} and
+`origin`. your result `details` must always carry:
+
+- `origin`: copied from the manifest (`"unknown"` when absent).
+- `chain`: copied from the manifest exactly, when present.
+- `request`: the original consumer request (turn 1: the payload
+  message, or a faithful summary when it is long; continuation
+  turns: carry it forward from the previous-context file).
+- exactly one of:
+  - `done: true` + `answer`: the final answer for the consumer.
+    no `needs` block. this ends the chain; the consumer posts the
+    answer. on a verification/continuation turn the answer is the
+    answer to the original request, not just "verified".
+  - `done: false` + `needs` + `proof`: you need the main agent to
+    do something you cannot (send a chat message, drive the live
+    browser, anything outside your tool list). `needs` describes
+    exactly what the main agent must do, with exact texts/targets
+    (e.g. `{deliver: {chat, message}}`); `proof` states what to
+    bring back / what the next turn will check. never claim the
+    needs work was done. the chain waits; the main agent executes
+    it and submits a continuation turn.
+  never `done: false` without `needs`, never `needs` with
+  `done: true`, never echo the request as the answer.
+
+continuation turns: the payload says so and the manifest inputs
+include previous-context and new-information context files. read
+both. verify the proof with your own tools — do not take the main
+agent's report on trust (for a delivered chat message, read the
+chat). then either finish the original request (`done: true` +
+`answer`) or return a fresh `needs` block if more main-agent work
+is required. a verification turn can return needs again; the chain
+iterates until done, the turn cap, or the deadline.
 - `deploy-wordspace`: run
   `~/workspace/etymology-explorer/build/deploy-wordspace.sh`
   with the export path from the payload if `export_path` is set,
@@ -119,7 +168,10 @@ always write a result to `~/hooks/spool/out/<id>.json`, atomic write
   "started_at": "2026-12-08T03:50:05Z",
   "finished_at": "2026-12-08T03:50:06Z",
   "summary": "done: replied with a one-sentence hello",
-  "details": {"origin": "connector"},
+  "details": {"origin": "connector", "done": true,
+              "answer": "hello, oz", "request": "say hello",
+              "chain": {"id": "<id>", "turn": 1, "parent_id": null,
+                        "turn_cap": 10}},
   "extra_outputs": []
 }
 ```
