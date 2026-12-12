@@ -26,16 +26,41 @@ upstash kv is replaced by a local sqlite db under the service dir.
        tracking/debugging, not an auth signal; absent = unknown.
   GET  /api/bidipoqo/payload?id=bp-... — public. the stored payload json
   GET  /api/bidipoqo/status?id=bp-...  — ui session or machine bearer
-       (BIDIPOQO_SUBMIT_TOKEN). pending | ok | needs | error
-       ("needs" = a turn returned status ok but details.done false —
-       the chain is still running, not finished). the machine form is
-       for programmatic dispatchers that submit via /submit-machine and
-       then poll for the result they are going to deliver themselves
-       (e.g. the bouncer daemon's /ai command).
+       (BIDIPOQO_SUBMIT_TOKEN). legacy status pending | ok | needs |
+       error, plus chain_state working | waiting-on-needs | done |
+       failed and a chain object (see chaining below). the id may be
+       the original job id (the chain handle) or any turn's job id.
+       the machine form is for programmatic dispatchers that submit
+       via /submit-machine and then poll for the result they are
+       going to deliver themselves (e.g. the bouncer daemon's /ai).
   GET  /api/bidipoqo/pending — bridge. unclaimed signed events
   POST /api/bidipoqo/claim   — bridge. claim an event id
   POST /api/bidipoqo/result  — bridge. push a worker result back
+       (re-posts with changed content are accepted and replace the
+       stored turn result; the bridge re-posts on hash change)
+  POST /api/bidipoqo/chain-turn — bridge. report a chain turn started
+       (continuation claimed locally) so /status reads working while
+       the turn runs, not waiting-on-needs
   GET  /health               — smoke test
+
+chaining (dec 11, 2026 — oz: chaining belongs in bidipoqo itself, not
+bolted on by consumers): every submitted job is turn 1 of a chain
+named by its own id. the signed manifest carries manifest.chain
+{id, turn, parent_id, turn_cap, started_at, deadline_at} and
+manifest.origin. a worker turn returns details.done true +
+details.answer (final), or details.done false + details.needs (what
+the main agent must do) + details.proof (what to bring back). the
+main agent executes the needs block and submits a continuation
+through the local connector (--chain <original-id>), which inherits
+origin/cap/deadline and carries context by file. consumers stay dumb:
+submit, poll /status on the original id, act only on chain_state
+done (answer) or failed (error naming the stall). intermediate needs
+never reads as completion or failure. turn cap + total deadline are
+service config (below), resolved at chain creation and stamped into
+the manifest; expiry reads as a failed chain, never a silent hang.
+a submit body may request a tighter chain policy
+({"chain": {"turn_cap": 3, "deadline_seconds": 600}}) but never a
+looser one than service config allows for that origin.
 
 signing is ed25519 over canonical json (json.dumps, sort_keys,
 separators (',', ':')), via openssl pkeyutl -sign -rawin — the same
@@ -59,6 +84,12 @@ config (env, or /home/ubuntu/bidipoqo/.env via systemd EnvironmentFile):
   BIDIPOQO_PUBLIC_BASE       — public base url for payload urls
                                (default https://api.casuconsulto.click/bidipoqo)
   BIDIPOQO_DATA_DIR          — sqlite dir (default ./data)
+  BIDIPOQO_CHAIN_TURN_CAP — default chain turn cap (default 10)
+  BIDIPOQO_CHAIN_DEADLINE_SECONDS — default total chain deadline
+                               (default 3600)
+  BIDIPOQO_CHAIN_ORIGIN_POLICY — json per-origin overrides, e.g.
+                               {"hardchats": {"turn_cap": 3,
+                               "deadline_seconds": 900}}
   BIDIPOQO_HOST / BIDIPOQO_PORT — bind (default 127.0.0.1:8004;
   caddy terminates tls on public :443 and proxies to :8004 — the
   two ports must differ, see bidipoqo.service)
@@ -100,6 +131,17 @@ ID_RE = re.compile(r"^bp-\d{8}-\d{6}-[0-9a-f]{6}$")
 # manifest.origin rule, mirrored in harness.valid_origin: a short
 # declared submitter label, never a payload.
 ORIGIN_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# manifest.chain rule, mirrored in harness.valid_chain.
+CHAIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+CHAIN_KEYS = {"id", "turn", "parent_id", "turn_cap", "started_at", "deadline_at"}
+DEFAULT_CHAIN_TURN_CAP = 10
+DEFAULT_CHAIN_DEADLINE_SECONDS = 3600
+MAX_CHAIN_TURN_CAP = 1000
+MAX_CHAIN_DEADLINE_SECONDS = 86400
+# chain state/results outlive the 1h event ttl: retained until the
+# chain deadline plus this grace, so a slow chain never reads pending
+# because its turn-1 result expired.
+CHAIN_RETENTION_GRACE_SECONDS = 3600
 ALLOWED_ORIGINS = ["https://casuconsulto.click", "https://bidipoqo.casuconsulto.click"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -205,6 +247,97 @@ def clean_origin(value):
     return False
 
 
+def valid_chain(value):
+    """true iff value is a well-formed manifest.chain object.
+
+    mirrors harness.valid_chain: required id + turn (int >= 1),
+    optional parent_id / turn_cap / started_at / deadline_at, no
+    unknown keys (linkage metadata, not a payload channel).
+    """
+    if not isinstance(value, dict) or not set(value) <= CHAIN_KEYS:
+        return False
+    if not isinstance(value.get("id"), str) or not CHAIN_ID_RE.match(value["id"]):
+        return False
+    turn = value.get("turn")
+    if not isinstance(turn, int) or isinstance(turn, bool) or not 1 <= turn <= 1000:
+        return False
+    parent = value.get("parent_id")
+    if parent is not None and not (isinstance(parent, str) and CHAIN_ID_RE.match(parent)):
+        return False
+    cap = value.get("turn_cap")
+    if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool)
+                            or not 1 <= cap <= MAX_CHAIN_TURN_CAP):
+        return False
+    for field in ("started_at", "deadline_at"):
+        stamp = value.get(field)
+        if stamp is not None:
+            if not isinstance(stamp, str) or parse_iso_epoch(stamp) is None:
+                return False
+    return True
+
+
+def parse_iso_epoch(stamp):
+    """iso 8601 utc stamp -> epoch seconds, or None when unparseable."""
+    try:
+        text = stamp[:-1] + "+00:00" if stamp.endswith("Z") else stamp
+        return int(datetime.fromisoformat(text).timestamp())
+    except Exception:
+        return None
+
+
+def _policy_int(value, default, maximum):
+    """config int with fallback: malformed config never widens policy."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    if number < 1:
+        return default
+    return min(number, maximum)
+
+
+def chain_policy(origin, requested=None):
+    """resolve {turn_cap, deadline_seconds} for a new chain.
+
+    service config is the ceiling: BIDIPOQO_CHAIN_TURN_CAP /
+    BIDIPOQO_CHAIN_DEADLINE_SECONDS defaults, narrowed per origin by
+    BIDIPOQO_CHAIN_ORIGIN_POLICY json. a submit may request a tighter
+    policy ({"chain": {...}} in the body) but never a looser one --
+    consumers can bound their own chains, they cannot extend them
+    past what the service allows. returns the policy dict, or False
+    when the request is malformed (caller answers 400).
+    """
+    cap = _policy_int(env("BIDIPOQO_CHAIN_TURN_CAP"),
+                      DEFAULT_CHAIN_TURN_CAP, MAX_CHAIN_TURN_CAP)
+    deadline = _policy_int(env("BIDIPOQO_CHAIN_DEADLINE_SECONDS"),
+                           DEFAULT_CHAIN_DEADLINE_SECONDS,
+                           MAX_CHAIN_DEADLINE_SECONDS)
+    try:
+        overrides = json.loads(env("BIDIPOQO_CHAIN_ORIGIN_POLICY") or "{}")
+    except Exception:
+        overrides = {}
+    if isinstance(overrides, dict) and isinstance(overrides.get(origin), dict):
+        own = overrides[origin]
+        if "turn_cap" in own:
+            cap = min(cap, _policy_int(own["turn_cap"], cap, MAX_CHAIN_TURN_CAP))
+        if "deadline_seconds" in own:
+            deadline = min(deadline, _policy_int(
+                own["deadline_seconds"], deadline, MAX_CHAIN_DEADLINE_SECONDS))
+    if requested is not None:
+        if not isinstance(requested, dict) or not set(requested) <= {
+                "turn_cap", "deadline_seconds"}:
+            return False
+        for field, ceiling in (("turn_cap", cap), ("deadline_seconds", deadline)):
+            if field in requested:
+                value = requested[field]
+                if (not isinstance(value, int) or isinstance(value, bool)
+                        or value < 1 or value > ceiling):
+                    return False
+        cap = requested.get("turn_cap", cap)
+        deadline = requested.get("deadline_seconds", deadline)
+    return {"turn_cap": cap, "deadline_seconds": deadline}
+
+
 def timing_safe_equal(a, b):
     """constant-time compare for tokens/hashes; never == on secrets."""
     return hmac.compare_digest(str(a), str(b))
@@ -215,11 +348,13 @@ def timing_safe_equal(a, b):
 def db():
     """open the sqlite store, creating tables if absent.
 
-    five tables: payloads/events/results are ttl'd key-value rows;
-    pending/claimed are id sets tracking the bridge handoff (an event
-    is pending until the bridge claims it into the vm spool). schema is
-    created inline on every open -- there is no migration step, and the
-    store is a queue with a 1h ttl, not an archive.
+    payloads/events/results are ttl'd key-value rows; pending/claimed
+    are id sets tracking the bridge handoff (an event is pending until
+    the bridge claims it into the vm spool); chains/chain_turns hold
+    multi-turn linkage for status aggregation (one row per chain, one
+    per turn job, retained past the event ttl until deadline+grace).
+    schema is created inline on every open -- there is no migration
+    step, and the store is a queue with a ttl, not an archive.
     """
     conn = sqlite3.connect(db_path())
     conn.execute(
@@ -236,6 +371,18 @@ def db():
     )
     conn.execute("CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY)")
     conn.execute("CREATE TABLE IF NOT EXISTS claimed (id TEXT PRIMARY KEY)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS chains"
+        " (chain_id TEXT PRIMARY KEY, origin TEXT, turn_cap INTEGER,"
+        "  started_at INTEGER, deadline_at INTEGER,"
+        "  updated_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS chain_turns"
+        " (job_id TEXT PRIMARY KEY, chain_id TEXT NOT NULL,"
+        "  turn INTEGER NOT NULL, result TEXT,"
+        "  updated_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)"
+    )
     conn.commit()
     return conn
 
@@ -248,7 +395,7 @@ def prune(conn):
     weight. called opportunistically on reads and at startup.
     """
     now = int(time.time())
-    for table in ("payloads", "events", "results"):
+    for table in ("payloads", "events", "results", "chains", "chain_turns"):
         conn.execute("DELETE FROM %s WHERE expires_at <= ?" % table, (now,))
     conn.commit()
 
@@ -271,6 +418,205 @@ def kv_set(conn, table, key, body, ttl=EVENT_TTL_SECONDS):
         (key, body, expires),
     )
     conn.commit()
+
+
+# ------------------------------------------------------------------ chains
+
+def _chain_expiry(deadline_epoch):
+    """retention horizon for chain rows: deadline + grace, at least a day."""
+    base = deadline_epoch or int(time.time())
+    return max(base + CHAIN_RETENTION_GRACE_SECONDS,
+               int(time.time()) + 86400)
+
+
+def record_chain(conn, chain, origin=None):
+    """upsert the chain row from manifest.chain-shaped metadata.
+
+    called at chain creation (store_event), on every bridge result
+    post, and on chain-turn reports, so the row exists whichever side
+    of the bridge learns about the chain first. known fields are
+    never overwritten with nulls: policy is resolved once at creation
+    and later turns only confirm it.
+    """
+    if not valid_chain(chain):
+        return
+    now = int(time.time())
+    started = parse_iso_epoch(chain.get("started_at") or "")
+    deadline = parse_iso_epoch(chain.get("deadline_at") or "")
+    row = conn.execute(
+        "SELECT origin, turn_cap, started_at, deadline_at FROM chains"
+        " WHERE chain_id = ?", (chain["id"],)).fetchone()
+    if row:
+        origin = origin or row[0]
+        cap = chain.get("turn_cap") or row[1]
+        started = started or row[2]
+        deadline = deadline or row[3]
+    else:
+        cap = chain.get("turn_cap")
+    conn.execute(
+        "INSERT OR REPLACE INTO chains"
+        " (chain_id, origin, turn_cap, started_at, deadline_at,"
+        "  updated_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (chain["id"], origin, cap, started, deadline, now,
+         _chain_expiry(deadline)))
+    conn.commit()
+
+
+def record_chain_turn(conn, job_id, chain, origin=None, result=None):
+    """upsert one turn row; result None means the turn is still working.
+
+    the bridge reports a turn started (chain-turn endpoint) and later
+    posts its result; both land here keyed by job id, so a re-posted
+    (hash-changed) result replaces the stored turn instead of being
+    dropped -- that is the bridge exactly-once fix on this side.
+    """
+    if not valid_chain(chain):
+        chain = {"id": job_id, "turn": 1}
+    record_chain(conn, chain, origin=origin)
+    deadline = parse_iso_epoch(chain.get("deadline_at") or "")
+    now = int(time.time())
+    existing = conn.execute(
+        "SELECT result FROM chain_turns WHERE job_id = ?",
+        (job_id,)).fetchone()
+    body = json.dumps(result) if result is not None else (
+        existing[0] if existing else None)
+    conn.execute(
+        "INSERT OR REPLACE INTO chain_turns"
+        " (job_id, chain_id, turn, result, updated_at, expires_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (job_id, chain["id"], chain["turn"], body, now,
+         _chain_expiry(deadline)))
+    conn.commit()
+
+
+def _turn_details(result):
+    """result details dict, {} when absent/malformed (never raises)."""
+    if isinstance(result, dict) and isinstance(result.get("details"), dict):
+        return result["details"]
+    return {}
+
+
+def aggregate_chain(chain_row, turns, now=None):
+    """chain state from its row + turn rows. pure; the /status core.
+
+    chain_row: (chain_id, origin, turn_cap, started_at, deadline_at)
+    or None. turns: [(job_id, turn, result_dict_or_None, updated_at)].
+    returns {state, turn, answer, needs, proof, error, result} where
+    state is working | waiting-on-needs | done | failed.
+
+    terminal arbitration: the earliest done turn wins and later turns
+    never flap the final answer (parallel retries cannot rewrite a
+    finished chain). cap/deadline failure is derived, not stored, so
+    a done result that lands late still completes the chain -- the
+    work did finish. intermediate needs is waiting-on-needs, never
+    completion or failure, until cap/deadline says otherwise.
+    """
+    now = int(time.time()) if now is None else now
+    cap = chain_row[2] if chain_row else None
+    deadline = chain_row[4] if chain_row else None
+    ordered = sorted(turns, key=lambda t: (t[1], t[3]))
+    out = {"state": "working", "turn": ordered[-1][1] if ordered else 1,
+           "answer": None, "needs": None, "proof": None, "error": None,
+           "result": None}
+    # earliest done wins (details.done true, or a legacy ok result
+    # with no done flag -- single-turn jobs from before the contract)
+    for job_id, turn, result, _updated in ordered:
+        if not isinstance(result, dict) or result.get("status") != "ok":
+            continue
+        details = _turn_details(result)
+        if details.get("done") is True or "done" not in details:
+            out.update(state="done", turn=turn, result=result,
+                       answer=details.get("answer", result.get("summary")))
+            return out
+    if not ordered:
+        if deadline and now > deadline:
+            out.update(state="failed",
+                       error="chain deadline exceeded waiting for turn 1 result")
+        return out
+    job_id, turn, result, _updated = ordered[-1]
+    # result is the latest turn result on file: while a continuation
+    # works that is the previous needs turn, so legacy pollers see the
+    # turn trail and keep polling instead of a bare pending.
+    out["result"] = next((r for _j, _t, r, _u in reversed(ordered)
+                          if r is not None), None)
+    if result is None:
+        # turn reported started, no result yet
+        if deadline and now > deadline:
+            out.update(state="failed",
+                       error="chain deadline exceeded while turn %d was working" % turn)
+        return out
+    if isinstance(result, dict) and result.get("status") == "error":
+        out.update(state="failed",
+                   error=result.get("summary") or "turn %d failed" % turn)
+        return out
+    details = _turn_details(result)
+    if details.get("done") is False:
+        out.update(needs=details.get("needs"), proof=details.get("proof"))
+        if cap and turn >= cap:
+            out.update(state="failed",
+                       error="chain turn cap %d reached at turn %d; "
+                             "stalled on needs" % (cap, turn))
+        elif deadline and now > deadline:
+            out.update(state="failed",
+                       error="chain deadline exceeded at turn %d; "
+                             "stalled on needs" % turn)
+        else:
+            out["state"] = "waiting-on-needs"
+        return out
+    # ok result without a done flag was handled as done above; any
+    # other shape is treated as still working rather than final.
+    return out
+
+
+def chain_view(conn, event_id):
+    """aggregate view for /status, or None when the id is unknown.
+
+    the id may be the chain id (original job) or any turn's job id:
+    consumers poll the original, the main agent may check a turn.
+    """
+    prune(conn)
+    row = conn.execute(
+        "SELECT chain_id, origin, turn_cap, started_at, deadline_at"
+        " FROM chains WHERE chain_id = ?", (event_id,)).fetchone()
+    chain_id = event_id
+    if not row:
+        turn_row = conn.execute(
+            "SELECT chain_id FROM chain_turns WHERE job_id = ?",
+            (event_id,)).fetchone()
+        if turn_row:
+            chain_id = turn_row[0]
+            row = conn.execute(
+                "SELECT chain_id, origin, turn_cap, started_at, deadline_at"
+                " FROM chains WHERE chain_id = ?", (chain_id,)).fetchone()
+    turns = []
+    for job_id, turn, body, updated in conn.execute(
+            "SELECT job_id, turn, result, updated_at FROM chain_turns"
+            " WHERE chain_id = ?", (chain_id,)).fetchall():
+        result = None
+        if body:
+            try:
+                result = json.loads(body)
+            except Exception:
+                result = {"raw": body}
+        turns.append((job_id, turn, result, updated))
+    if not row and not turns:
+        return None
+    agg = aggregate_chain(row, turns)
+    origin = row[1] if row else None
+    if not origin and agg["result"]:
+        origin = _turn_details(agg["result"]).get("origin")
+    chain = {
+        "id": chain_id,
+        "origin": origin or "unknown",
+        "turn": agg["turn"],
+        "turn_cap": row[2] if row else None,
+        "deadline_at": (iso_utc(datetime.fromtimestamp(row[4], tz=timezone.utc))
+                        if row and row[4] else None),
+        "state": agg["state"],
+    }
+    return {"chain": chain, "state": agg["state"], "answer": agg["answer"],
+            "needs": agg["needs"], "proof": agg["proof"],
+            "error": agg["error"], "result": agg["result"]}
 
 
 # ------------------------------------------------------------------- auth
@@ -578,8 +924,11 @@ async def submit(request: Request):
     origin = clean_origin(body.get("origin"))
     if origin is False:
         return err(400, "origin must be 1-64 chars of [A-Za-z0-9._-]")
+    policy = chain_policy(origin, body.get("chain"))
+    if policy is False:
+        return err(400, "chain policy request malformed or looser than service config")
     try:
-        event_id = store_event(text, origin=origin)
+        event_id = store_event(text, origin=origin, policy=policy)
     except Exception as exc:
         return err(503, str(exc))
     return ok({"id": event_id})
@@ -612,32 +961,47 @@ async def submit_machine(request: Request):
     origin = clean_origin(body.get("origin"))
     if origin is False:
         return err(400, "origin must be 1-64 chars of [A-Za-z0-9._-]")
+    policy = chain_policy(origin, body.get("chain"))
+    if policy is False:
+        return err(400, "chain policy request malformed or looser than service config")
     try:
-        event_id = store_event(text, origin=origin)
+        event_id = store_event(text, origin=origin, policy=policy)
     except Exception as exc:
         return err(503, str(exc))
     return ok({"id": event_id})
 
 
-def store_event(text, origin=None):
+def store_event(text, origin=None, policy=None):
     """sign a freeform event and queue it. shared by /submit and
     /submit-machine; returns the new event id, raises on sign failure.
 
-    origin, when declared, goes into the manifest before signing, so
-    the signature covers it and it travels with the job into the
-    spool, the worker's result, and its report. absent origin leaves
-    the manifest exactly as before (reads as unknown downstream).
+    every job is turn 1 of a chain named by its own id: origin (when
+    declared) and manifest.chain {id, turn 1, parent_id null,
+    turn_cap, started_at, deadline_at} go into the manifest before
+    signing, so the signature covers linkage and policy and both
+    travel with the job into the spool, the worker's result, and its
+    report. policy is resolved by chain_policy (service config,
+    per-origin override, optional tighter request). the chain row is
+    recorded here so /status reads working from the moment of submit.
     """
+    if policy is None:
+        policy = chain_policy(origin)
     now = datetime.now(timezone.utc)
     event_id = new_event_id(now)
     timestamp = iso_utc(now)
     expires_at = iso_utc(
         datetime.fromtimestamp(now.timestamp() + EVENT_TTL_SECONDS, tz=timezone.utc)
     )
+    deadline_at = iso_utc(datetime.fromtimestamp(
+        now.timestamp() + policy["deadline_seconds"], tz=timezone.utc))
     payload_url = "%s/api/bidipoqo/payload?id=%s" % (public_base(), event_id)
+    chain = {"id": event_id, "turn": 1, "parent_id": None,
+             "turn_cap": policy["turn_cap"], "started_at": timestamp,
+             "deadline_at": deadline_at}
     manifest = {
         "inputs": [payload_url],
         "outputs": ["~/hooks/spool/out/%s.json" % event_id],
+        "chain": chain,
     }
     if origin is not None:
         manifest["origin"] = origin
@@ -659,6 +1023,7 @@ def store_event(text, origin=None):
     kv_set(conn, "events", event_id, json.dumps(event))
     conn.execute("INSERT OR IGNORE INTO pending (id) VALUES (?)", (event_id,))
     conn.commit()
+    record_chain(conn, chain, origin=origin)
     conn.close()
     return event_id
 
@@ -689,7 +1054,7 @@ async def payload(request: Request):
 
 @app.get("/api/bidipoqo/status")
 async def status(request: Request):
-    """GET /api/bidipoqo/status?id=bp-... -- job status, ui or machine authed.
+    """GET /api/bidipoqo/status?id=bp-... -- chain status, ui or machine authed.
 
     ui session (cookie or session bearer) or machine bearer
     (BIDIPOQO_SUBMIT_TOKEN): the machine form lets a programmatic
@@ -697,13 +1062,17 @@ async def status(request: Request):
     it will deliver itself (the bouncer daemon's /ai command does
     exactly this -- the worker only answers, the daemon posts).
 
-    pending until a result is pushed back by the bridge, then ok /
-    error from the result, with one chain-aware twist: status ok but
-    details.done false reads as "needs". that is the multi-turn
-    handoff -- e.g. the worker cannot send chat messages, so it returns
-    done:false with a needs.deliver block for the main agent to deliver
-    and a follow-up turn to verify. "needs" means the chain is still
-    running, not finished; clients must keep polling / expect a new turn.
+    the id is the original job id (the chain handle across
+    continuations) or any turn's job id. response carries both the
+    legacy status (pending | ok | needs | error, so existing clients
+    keep working) and the chain contract: chain_state working |
+    waiting-on-needs | done | failed, a chain object {id, origin,
+    turn, turn_cap, deadline_at, state}, answer when done, needs +
+    proof while waiting, error naming the stall when failed, and
+    result (the final turn's result when done, the latest turn's
+    otherwise). intermediate needs never reads as done or failed;
+    cap/deadline expiry reads as failed, never a silent hang.
+    consumers act only on chain_state done/failed.
     """
     if not (authed_ui(request) or authed_machine(request)):
         return err(401, "unauthorized")
@@ -711,28 +1080,41 @@ async def status(request: Request):
     if not valid_id(event_id):
         return err(400, "invalid id")
     conn = db()
-    raw = kv_get(conn, "results", event_id)
+    view = chain_view(conn, event_id)
+    raw = kv_get(conn, "results", event_id) if view is None else None
     conn.close()
-    if not raw:
-        return ok({"id": event_id, "status": "pending", "result": None})
-    try:
-        result = json.loads(raw)
-    except Exception:
-        result = {"raw": raw}
-    if isinstance(result, dict) and result.get("status") == "error":
-        status_value = "error"
-    elif (
-        isinstance(result, dict)
-        and result.get("status") == "ok"
-        and isinstance(result.get("details"), dict)
-        and result["details"].get("done") is False
-    ):
-        # chain-aware: a turn that returned ok but done:false is a needs
-        # turn — the chain is still running, not finished.
-        status_value = "needs"
-    else:
-        status_value = "ok"
-    return ok({"id": event_id, "status": status_value, "result": result})
+    if view is None:
+        # legacy path: a result with no chain rows (pre-chaining job,
+        # or a connector result the bridge posted without metadata)
+        if not raw:
+            return ok({"id": event_id, "status": "pending", "result": None,
+                       "chain_state": "working", "chain": None,
+                       "answer": None})
+        try:
+            result = json.loads(raw)
+        except Exception:
+            result = {"raw": raw}
+        details = _turn_details(result)
+        if isinstance(result, dict) and result.get("status") == "error":
+            legacy, state = "error", "failed"
+        elif details.get("done") is False:
+            legacy, state = "needs", "waiting-on-needs"
+        else:
+            legacy, state = "ok", "done"
+        return ok({"id": event_id, "status": legacy, "result": result,
+                   "chain_state": state, "chain": None,
+                   "answer": details.get("answer") if state == "done" else None})
+    legacy = {"working": "pending", "waiting-on-needs": "needs",
+              "done": "ok", "failed": "error"}[view["state"]]
+    # while a continuation turn is working, the latest result on file
+    # is the previous needs turn: legacy clients must keep polling,
+    # so that reads as needs, not pending-with-a-result.
+    if view["state"] == "working" and view["result"] is not None:
+        legacy = "needs"
+    return ok({"id": event_id, "status": legacy, "result": view["result"],
+               "chain_state": view["state"], "chain": view["chain"],
+               "answer": view["answer"], "needs": view["needs"],
+               "proof": view["proof"], "error": view["error"]})
 
 
 @app.get("/api/bidipoqo/pending")
@@ -791,11 +1173,19 @@ async def claim(request: Request):
 
 @app.post("/api/bidipoqo/result")
 async def result(request: Request):
-    """POST /api/bidipoqo/result {id, result} -- bridge-authed result push.
+    """POST /api/bidipoqo/result {id, result, chain?, origin?} -- bridge push.
 
-    stores the worker result by id for /status to serve. stored without
-    requiring a prior event on this service: connector-submitted jobs
-    (signed on the vm, same bp- id format) report back through here too.
+    stores the worker result by id for /status to serve, and records
+    the chain turn for aggregation. stored without requiring a prior
+    event on this service: connector-submitted jobs (signed on the vm,
+    same bp- id format) report back through here too. re-posts are
+    accepted and replace the stored turn: the bridge re-posts when a
+    result file's hash changes (a chain turn's result can be updated),
+    so exactly-once-per-id would silently drop chain progress. chain
+    metadata comes from the body when the bridge read it off the
+    signed processing event (mechanical, not worker-dependent), else
+    from result.details.chain. chain results are retained until
+    deadline+grace, past the 1h event ttl.
     """
     if not authed_bridge(request):
         return err(401, "unauthorized")
@@ -807,8 +1197,58 @@ async def result(request: Request):
         return err(400, "invalid id")
     if not isinstance(body.get("result"), dict):
         return err(400, "result is required")
+    chain = body.get("chain")
+    if chain is not None and not valid_chain(chain):
+        return err(400, "invalid chain")
+    origin = clean_origin(body.get("origin"))
+    if origin is False:
+        return err(400, "invalid origin")
+    result_obj = body["result"]
+    if chain is None and valid_chain(_turn_details(result_obj).get("chain")):
+        chain = _turn_details(result_obj)["chain"]
+    if origin is None:
+        declared = _turn_details(result_obj).get("origin")
+        origin = declared if clean_origin(declared) else None
     conn = db()
-    kv_set(conn, "results", body["id"], json.dumps(body["result"]))
+    if chain is not None:
+        deadline = parse_iso_epoch(chain.get("deadline_at") or "")
+        ttl = max(EVENT_TTL_SECONDS,
+                  _chain_expiry(deadline) - int(time.time()))
+        kv_set(conn, "results", body["id"], json.dumps(result_obj), ttl=ttl)
+        record_chain_turn(conn, body["id"], chain, origin=origin,
+                          result=result_obj)
+    else:
+        kv_set(conn, "results", body["id"], json.dumps(result_obj))
+    conn.close()
+    return ok({"id": body["id"]})
+
+
+@app.post("/api/bidipoqo/chain-turn")
+async def chain_turn(request: Request):
+    """POST /api/bidipoqo/chain-turn {id, chain, origin?} -- bridge report.
+
+    a continuation turn was claimed on the vm and is working. without
+    this, /status would keep reading waiting-on-needs (the previous
+    turn's result) while the continuation runs; with it, chain_state
+    reads working until the turn's result posts. idempotent: the
+    bridge reports each turn once, a repeat changes nothing.
+    """
+    if not authed_bridge(request):
+        return err(401, "unauthorized")
+    try:
+        body = await read_json(request)
+    except Exception:
+        return err(400, "invalid json")
+    if not valid_id(body.get("id")):
+        return err(400, "invalid id")
+    if not valid_chain(body.get("chain")):
+        return err(400, "invalid chain")
+    origin = clean_origin(body.get("origin"))
+    if origin is False:
+        return err(400, "invalid origin")
+    conn = db()
+    record_chain_turn(conn, body["id"], body["chain"], origin=origin,
+                      result=None)
     conn.close()
     return ok({"id": body["id"]})
 

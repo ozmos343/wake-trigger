@@ -21,6 +21,7 @@ import types
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP_PY = os.path.join(ROOT, "service", "app.py")
 MACHINE_TOKEN = "test-machine-token"
+BRIDGE_TOKEN = "test-bridge-token"
 JOB_ID = "bp-20261212-011511-dac5e4"
 
 PASS = 0
@@ -105,6 +106,7 @@ def load_app(data_dir):
     """import service/app.py as a module with test env in place."""
     os.environ["BIDIPOQO_DATA_DIR"] = data_dir
     os.environ["BIDIPOQO_SUBMIT_TOKEN"] = MACHINE_TOKEN
+    os.environ["BIDIPOQO_BRIDGE_TOKEN"] = BRIDGE_TOKEN
     os.environ["BIDIPOQO_UI_SECRET"] = "test-ui-secret"
     install_stubs()
     spec = importlib.util.spec_from_file_location("bidipoqo_service_app", APP_PY)
@@ -130,7 +132,9 @@ def main():
         check(
             "machine bearer: status pending",
             resp.status_code == 200
-            and resp.content == {"ok": True, "id": JOB_ID, "status": "pending", "result": None},
+            and resp.content["status"] == "pending"
+            and resp.content["result"] is None
+            and resp.content["chain_state"] == "working",
             repr(resp.content),
         )
 
@@ -254,6 +258,227 @@ def main():
             )
         else:
             print("SKIP: submit-machine origin signing (no publisher key)")
+
+
+        # ---- chaining: linkage, aggregation, cap/deadline, re-post ----
+        bridge = {"Authorization": "Bearer " + BRIDGE_TOKEN}
+
+        def bridge_post(fn, body):
+            return asyncio.run(fn(FakeRequest(headers=bridge, body=body)))
+
+        if os.path.isfile(key_path):
+            # submit stamps manifest.chain turn 1 + policy; status working
+            resp = machine_submit({"text": "chain me", "origin": "hardchats"})
+            chain_id = resp.content["id"]
+            manifest = stored_manifest(chain_id)
+            check(
+                "submit stamps manifest.chain turn 1, cap 10",
+                manifest["chain"]["id"] == chain_id
+                and manifest["chain"]["turn"] == 1
+                and manifest["chain"]["parent_id"] is None
+                and manifest["chain"]["turn_cap"] == 10
+                and manifest["chain"]["deadline_at"] > manifest["chain"]["started_at"],
+                repr(manifest),
+            )
+            resp = call(headers=machine, job_id=chain_id)
+            check(
+                "status on original id: working, chain labeled by origin",
+                resp.content["chain_state"] == "working"
+                and resp.content["status"] == "pending"
+                and resp.content["chain"]["origin"] == "hardchats"
+                and resp.content["chain"]["turn"] == 1,
+                repr(resp.content),
+            )
+            chain1 = manifest["chain"]
+            needs_result = {
+                "id": chain_id, "status": "ok", "summary": "needs delivery",
+                "details": {"origin": "hardchats", "chain": chain1,
+                            "done": False,
+                            "needs": {"deliver": {"chat": "bidipoqo",
+                                                   "message": "hi"}},
+                            "proof": "message appears in chat"}}
+            resp = bridge_post(app.result, {"id": chain_id,
+                                            "result": needs_result,
+                                            "chain": chain1,
+                                            "origin": "hardchats"})
+            check("bridge result post with chain: ok", resp.status_code == 200,
+                  repr(resp.content))
+            resp = call(headers=machine, job_id=chain_id)
+            check(
+                "needs turn: waiting-on-needs, legacy needs, needs+proof surfaced",
+                resp.content["chain_state"] == "waiting-on-needs"
+                and resp.content["status"] == "needs"
+                and resp.content["needs"]["deliver"]["message"] == "hi"
+                and resp.content["proof"] == "message appears in chat"
+                and resp.content["answer"] is None,
+                repr(resp.content),
+            )
+            # continuation turn reported started: working, legacy needs
+            cont_id = "bp-20261212-030000-def456"
+            chain2 = dict(chain1, turn=2, parent_id=chain_id)
+            resp = bridge_post(app.chain_turn, {"id": cont_id, "chain": chain2,
+                                                "origin": "hardchats"})
+            check("bridge chain-turn report: ok", resp.status_code == 200,
+                  repr(resp.content))
+            resp = call(headers=machine, job_id=chain_id)
+            check(
+                "continuation working: chain_state working, legacy needs",
+                resp.content["chain_state"] == "working"
+                and resp.content["status"] == "needs"
+                and resp.content["chain"]["turn"] == 2,
+                repr(resp.content),
+            )
+            done_result = {
+                "id": cont_id, "status": "ok", "summary": "done",
+                "details": {"origin": "hardchats", "chain": chain2,
+                            "done": True, "answer": "final answer"}}
+            bridge_post(app.result, {"id": cont_id, "result": done_result,
+                                     "chain": chain2, "origin": "hardchats"})
+            resp = call(headers=machine, job_id=chain_id)
+            check(
+                "continuation done: done + final answer on original id",
+                resp.content["chain_state"] == "done"
+                and resp.content["status"] == "ok"
+                and resp.content["answer"] == "final answer"
+                and resp.content["result"]["id"] == cont_id,
+                repr(resp.content),
+            )
+            resp = call(headers=machine, job_id=cont_id)
+            check(
+                "status by turn id resolves to the chain",
+                resp.content["chain_state"] == "done"
+                and resp.content["chain"]["id"] == chain_id,
+                repr(resp.content),
+            )
+            # earliest done wins: a later done turn cannot flap the answer
+            late_id = "bp-20261212-030100-aaa111"
+            chain3 = dict(chain1, turn=3, parent_id=cont_id)
+            bridge_post(app.result, {
+                "id": late_id, "chain": chain3, "origin": "hardchats",
+                "result": {"id": late_id, "status": "ok", "summary": "late",
+                           "details": {"done": True, "answer": "wrong"}}})
+            resp = call(headers=machine, job_id=chain_id)
+            check(
+                "earliest done wins over later done turn",
+                resp.content["answer"] == "final answer",
+                repr(resp.content),
+            )
+            # re-post with changed content replaces the stored turn
+            resp = machine_submit({"text": "repost me", "origin": "hardchats",
+                                   "chain": {"turn_cap": 3,
+                                             "deadline_seconds": 600}})
+            repost_id = resp.content["id"]
+            rmanifest = stored_manifest(repost_id)
+            check(
+                "requested tighter chain policy honored",
+                rmanifest["chain"]["turn_cap"] == 3,
+                repr(rmanifest),
+            )
+            rchain = rmanifest["chain"]
+            bridge_post(app.result, {
+                "id": repost_id, "chain": rchain, "origin": "hardchats",
+                "result": {"id": repost_id, "status": "ok", "summary": "v1",
+                           "details": {"done": False,
+                                       "needs": {"x": 1}}}})
+            bridge_post(app.result, {
+                "id": repost_id, "chain": rchain, "origin": "hardchats",
+                "result": {"id": repost_id, "status": "ok", "summary": "v2",
+                           "details": {"done": True, "answer": "v2 answer"}}})
+            resp = call(headers=machine, job_id=repost_id)
+            check(
+                "re-posted result replaces turn (bridge hash re-post)",
+                resp.content["chain_state"] == "done"
+                and resp.content["answer"] == "v2 answer",
+                repr(resp.content),
+            )
+            # looser-than-config policy request rejected
+            resp = machine_submit({"text": "too loose",
+                                   "chain": {"turn_cap": 999}})
+            check("looser chain policy request: 400",
+                  resp.status_code == 400, repr(resp.content))
+            # per-origin service config narrows the ceiling
+            os.environ["BIDIPOQO_CHAIN_ORIGIN_POLICY"] = json.dumps(
+                {"hardchats": {"turn_cap": 3, "deadline_seconds": 900}})
+            resp = machine_submit({"text": "policy", "origin": "hardchats"})
+            check(
+                "per-origin policy: hardchats cap 3 from service config",
+                stored_manifest(resp.content["id"])["chain"]["turn_cap"] == 3,
+                repr(resp.content),
+            )
+            resp = machine_submit({"text": "policy", "origin": "hardchats",
+                                   "chain": {"turn_cap": 5}})
+            check("request above per-origin ceiling: 400",
+                  resp.status_code == 400, repr(resp.content))
+            del os.environ["BIDIPOQO_CHAIN_ORIGIN_POLICY"]
+
+        # cap expiry: needs at the cap reads failed, naming the stall
+        cap_id = "bp-20261212-040000-ca9001"
+        cap_chain = {"id": cap_id, "turn": 1, "parent_id": None,
+                     "turn_cap": 1, "started_at": "2026-12-12T04:00:00Z",
+                     "deadline_at": "2999-01-01T00:00:00Z"}
+        bridge_post(app.result, {
+            "id": cap_id, "chain": cap_chain, "origin": "hardchats",
+            "result": {"id": cap_id, "status": "ok", "summary": "needs",
+                       "details": {"done": False, "needs": {"x": 1}}}})
+        resp = call(headers=machine, job_id=cap_id)
+        check(
+            "cap expiry: failed naming turn cap stall, legacy error",
+            resp.content["chain_state"] == "failed"
+            and resp.content["status"] == "error"
+            and "turn cap 1" in resp.content["error"],
+            repr(resp.content),
+        )
+        # deadline expiry: needs past deadline reads failed
+        dl_id = "bp-20261212-040100-d10001"
+        dl_chain = {"id": dl_id, "turn": 1, "parent_id": None,
+                    "turn_cap": 10, "started_at": "2020-01-01T00:00:00Z",
+                    "deadline_at": "2020-01-01T01:00:00Z"}
+        bridge_post(app.result, {
+            "id": dl_id, "chain": dl_chain, "origin": "hardchats",
+            "result": {"id": dl_id, "status": "ok", "summary": "needs",
+                       "details": {"done": False, "needs": {"x": 1}}}})
+        resp = call(headers=machine, job_id=dl_id)
+        check(
+            "deadline expiry: failed naming deadline stall",
+            resp.content["chain_state"] == "failed"
+            and "deadline" in resp.content["error"],
+            repr(resp.content),
+        )
+        # error turn: failed with the turn's summary
+        err_id = "bp-20261212-040200-e44001"
+        err_chain = {"id": err_id, "turn": 1, "parent_id": None,
+                     "turn_cap": 10, "started_at": "2026-12-12T04:02:00Z",
+                     "deadline_at": "2999-01-01T00:00:00Z"}
+        bridge_post(app.result, {
+            "id": err_id, "chain": err_chain, "origin": "hardchats",
+            "result": {"id": err_id, "status": "error",
+                       "summary": "worker refused", "details": {}}})
+        resp = call(headers=machine, job_id=err_id)
+        check(
+            "error turn: failed with summary",
+            resp.content["chain_state"] == "failed"
+            and resp.content["error"] == "worker refused",
+            repr(resp.content),
+        )
+        # invalid chain metadata on result post: 400, nothing stored
+        resp = bridge_post(app.result, {
+            "id": "bp-20261212-040300-bad001",
+            "chain": {"id": "bad id!", "turn": 1},
+            "result": {"status": "ok", "details": {"done": True}}})
+        check("invalid chain on result post: 400",
+              resp.status_code == 400, repr(resp.content))
+        # aggregate_chain pure: working turn past deadline fails
+        agg = app.aggregate_chain(
+            ("bp-x", "hardchats", 10, 1000, 2000),
+            [("bp-x", 1, {"status": "ok",
+                          "details": {"done": False, "needs": {}}}, 1500),
+             ("bp-y", 2, None, 1600)],
+            now=3000)
+        check(
+            "aggregate: working turn past deadline failed naming turn",
+            agg["state"] == "failed" and "turn 2" in agg["error"],
+            repr(agg),
+        )
 
         # machine token unset: machine auth fails closed, ui unaffected
         del os.environ["BIDIPOQO_SUBMIT_TOKEN"]
