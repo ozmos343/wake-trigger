@@ -9,12 +9,15 @@ against it with BRIDGE_BASE_URL. all state is in temp dirs; the real
 import fcntl
 import functools
 import http.server
+import importlib.util
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BRIDGE = os.path.join(ROOT, "bridge", "bridge.py")
@@ -36,13 +39,17 @@ def check(name, cond, detail=""):
 
 
 class FakeHub(http.server.BaseHTTPRequestHandler):
-    """local stand-in for the bidipoqo api: pending/claim/result only.
+    """local stand-in for the bidipoqo api: pending/claim/result + sse.
 
     state is a class attribute swapped per scenario ({events, claims,
-    results}); auth is checked exactly like the real bridge endpoints
-    (Bearer token) so the wrong-token path is real.
+    results, chain_turns, sse_queues, sse_connections, sse_drop});
+    auth is checked exactly like the real bridge endpoints (Bearer
+    token) so the wrong-token path is real. the sse handler registers
+    a queue per connection; the test pushes pending frames into every
+    queue, and sse_drop closes current connections to exercise the
+    daemon's reconnect + refetch.
     """
-    state = None  # set per test: {"events": [...], "claims": [], "results": []}
+    state = None  # set per test, see main()
 
     def log_message(self, *args):
         pass
@@ -59,11 +66,40 @@ class FakeHub(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/api/bidipoqo/bridge/events":
+            return self._sse()
         if self.path != "/api/bidipoqo/pending":
             return self._send(404, {"ok": False, "error": "not found"})
         if not self._auth_ok():
             return self._send(401, {"ok": False, "error": "unauthorized"})
         return self._send(200, {"ok": True, "events": list(self.state["events"])})
+
+    def _sse(self):
+        """sse stream: connected comment, test-pushed frames, heartbeats."""
+        if not self._auth_ok():
+            return self._send(401, {"ok": False, "error": "unauthorized"})
+        frames = queue.Queue()
+        self.state["sse_queues"].append(frames)
+        self.state["sse_connections"] += 1
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            while not self.state["sse_drop"]:
+                try:
+                    frame = frames.get(timeout=0.2)
+                    self.wfile.write(frame.encode("utf-8"))
+                except queue.Empty:
+                    self.wfile.write(b": heartbeat\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            if frames in self.state["sse_queues"]:
+                self.state["sse_queues"].remove(frames)
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -113,7 +149,8 @@ def main():
         for d in ("hooks/spool/in", "hooks/spool/out", "hooks/spool/processing",
                   "hooks/state/wake-trigger"):
             os.makedirs(os.path.join(home, d))
-        state = {"events": [], "claims": [], "results": [], "chain_turns": []}
+        state = {"events": [], "claims": [], "results": [], "chain_turns": [],
+                 "sse_queues": [], "sse_connections": 0, "sse_drop": False}
         FakeHub.state = state
         httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeHub)
         port = httpd.server_address[1]
@@ -272,6 +309,123 @@ def main():
                   and "wt-bridge-002" not in state["claims"],
                   r.stdout + r.stderr)
             fcntl.flock(lock_f, fcntl.LOCK_UN)
+
+        # 6b. sse parse unit: comments dropped, multi-line data joined
+        spec = importlib.util.spec_from_file_location("bridge_mod", BRIDGE)
+        bridge_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge_mod)
+        frames = list(bridge_mod.parse_sse([
+            ": connected\n", "\n",
+            "event: pending\n", 'data: {"id": "a"}\n', "\n",
+            ": heartbeat\n", "\n",
+            "data: line1\n", "data: line2\n", "\n",
+        ]))
+        check("parse_sse: frames, comments, multi-line data",
+              frames == [("pending", '{"id": "a"}'),
+                         ("message", "line1\nline2")],
+              repr(frames))
+
+        # 6c. daemon: sse pending pulls+claims, spool change pushes
+        # result, single-instance refusal, reconnect refetch,
+        # kill switches, clean sigterm
+        def wait_for(predicate, timeout=6):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                if predicate():
+                    return True
+                time.sleep(0.05)
+            return predicate()
+
+        daemon_env = dict(base_env)
+        daemon_env["WAKE_BRIDGE_BACKOFF_INITIAL_SECONDS"] = "0.2"
+        daemon_env["WAKE_BRIDGE_BACKOFF_CAP_SECONDS"] = "1"
+        daemon_env["WAKE_BRIDGE_WATCHDOG_SECONDS"] = "5"
+        state_dir = os.path.join(home, "hooks/state/wake-trigger")
+        pidfile = os.path.join(state_dir, "bridge-daemon.pid")
+        daemon = subprocess.Popen(
+            [sys.executable, BRIDGE, "daemon"], env=daemon_env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            check("daemon: pidfile + sse connected",
+                  wait_for(lambda: os.path.exists(pidfile)
+                           and state["sse_connections"] >= 1))
+            state["events"] = [{"id": "wt-daemon-001", "type": "freeform"}]
+            for frames_q in list(state["sse_queues"]):
+                frames_q.put('event: pending\ndata: {"id": "wt-daemon-001"}\n\n')
+            check("daemon: pending frame pulls event + claims",
+                  wait_for(lambda: os.path.exists(
+                      os.path.join(home, "hooks/spool/in/wt-daemon-001.json"))
+                      and "wt-daemon-001" in state["claims"]))
+            dresult = {"id": "wt-daemon-001", "type": "freeform",
+                       "status": "ok", "summary": "done", "details": {},
+                       "extra_outputs": []}
+            with open(os.path.join(
+                    home, "hooks/spool/out/wt-daemon-001.json"), "w") as f:
+                json.dump(dresult, f)
+            check("daemon: spool/out change posts result without sync",
+                  wait_for(lambda: any(
+                      r.get("id") == "wt-daemon-001"
+                      for r in state["results"])))
+            second = subprocess.run(
+                [sys.executable, BRIDGE, "daemon"], env=daemon_env,
+                capture_output=True, text=True, timeout=10)
+            check("daemon: second instance refused",
+                  second.returncode == 1
+                  and "already running" in second.stderr,
+                  second.stdout + second.stderr)
+            off_env = dict(daemon_env, WAKE_BRIDGE_DAEMON="off")
+            r = subprocess.run([sys.executable, BRIDGE, "daemon"],
+                               env=off_env, capture_output=True, text=True,
+                               timeout=10)
+            check("daemon: env kill switch exits 0",
+                  r.returncode == 0 and "kill switch" in r.stderr,
+                  r.stdout + r.stderr)
+            # reconnect: event stored while disconnected is refetched
+            state["events"] = [{"id": "wt-daemon-002", "type": "freeform"}]
+            connections_before = state["sse_connections"]
+            state["sse_drop"] = True
+            reconnected = wait_for(
+                lambda: state["sse_connections"] > connections_before)
+            state["sse_drop"] = False
+            check("daemon: reconnects after sse drop", reconnected)
+            check("daemon: reconnect refetches pending",
+                  wait_for(lambda: os.path.exists(
+                      os.path.join(home, "hooks/spool/in/wt-daemon-002.json"))
+                      and "wt-daemon-002" in state["claims"]))
+            # state-file kill switch stops the running daemon
+            off_file = os.path.join(state_dir, "bridge-daemon.off")
+            with open(off_file, "w") as f:
+                f.write("off\n")
+            try:
+                daemon.wait(timeout=6)
+                stopped = daemon.returncode == 0
+            except subprocess.TimeoutExpired:
+                stopped = False
+            check("daemon: off-file kill switch stops it cleanly", stopped)
+            check("daemon: pidfile removed on clean exit",
+                  not os.path.exists(pidfile))
+            os.unlink(off_file)
+        finally:
+            if daemon.poll() is None:
+                daemon.terminate()
+                try:
+                    daemon.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+        # sigterm: fresh daemon terminates clean, pidfile removed
+        daemon = subprocess.Popen(
+            [sys.executable, BRIDGE, "daemon"], env=daemon_env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            started = wait_for(lambda: os.path.exists(pidfile))
+            daemon.terminate()
+            daemon.wait(timeout=6)
+            check("daemon: sigterm clean exit, pidfile removed",
+                  started and daemon.returncode == 0
+                  and not os.path.exists(pidfile))
+        finally:
+            if daemon.poll() is None:
+                daemon.kill()
 
         # 7. usage error (no subcommand) still exits 0 — never breaks a caller
         r = subprocess.run([sys.executable, BRIDGE],
