@@ -3,8 +3,12 @@
 #
 # polls ~/hooks/spool/in/ for the oldest *.json event, claims it by
 # moving it to ~/hooks/spool/processing/ so it can't double-fire,
-# then wakes the worker with the event as payload.
-# if there is no job, stays silent.
+# then wakes the worker with the event as payload. before claiming,
+# chain-scan checks spool state for a chain turn waiting on needs
+# (or failed by cap/deadline) and wakes once per chain+turn with the
+# needs block + chain context, so the main agent can execute the
+# needs block and submit a continuation. if there is no job and no
+# chain needs, stays silent.
 # verification is NOT done here — that is the harness's job, in the
 # worker run. this script only claims and wakes.
 #
@@ -32,6 +36,22 @@ mkdir -p "$SPOOL_IN" "$PROCESSING"
 # skipped in dry runs so a dry run moves nothing.
 if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]; then
   python3 "$HOME/workspace/wake-trigger/bridge/bridge.py" sync 2>/dev/null || true
+fi
+
+# chain needs wake: deduped once per chain+turn by chain-scan state.
+# dry runs report without marking state or waking.
+if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then
+  chain_payload="$(python3 "$HOME/workspace/wake-trigger/hooks/chain-scan.py" --dry-run 2>/dev/null || true)"
+  if [ -n "$chain_payload" ]; then
+    silent "would wake for chain needs" "$chain_payload"
+    exit 0
+  fi
+else
+  chain_payload="$(python3 "$HOME/workspace/wake-trigger/hooks/chain-scan.py" 2>/dev/null || true)"
+  if [ -n "$chain_payload" ]; then
+    wake "bidipoqo chain needs" "$chain_payload"
+    exit 0
+  fi
 fi
 
 # oldest *.json by mtime. empty output means no jobs.
