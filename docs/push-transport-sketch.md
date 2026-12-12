@@ -1,0 +1,138 @@
+# push transport sketch
+
+status: sketch (dec 11, 2026). phase 0 shipped; phases 1-3 are
+proposals awaiting oz's call. nothing here changes the signed
+event, the spool, or the chain contract — push is transport only.
+
+## where the time goes
+
+a chained `/ai` through hardchats took ~94s end to end, ~79s
+honest (15s was a deliberate sleep before the continuation).
+rough inventory of one chain, before phase 0:
+
+- model turns: turn 1, the wake relay, turn 2 — ~20-25s each.
+  this is the floor. an llm turn is an llm turn.
+- plumbing hops, each bounded by a poll interval:
+  - bridge fetch (api pending → spool/in): ≤5s, rode the hook poll
+  - hook pickup (spool/in → worker wake): ≤5s, hook interval
+  - needs detection (spool/out → chain wake): ≤5s, rode the hook poll
+  - bridge post (spool/out → api): ≤5s, rode the hook poll
+  - daemon poll (api status → irc post): daemon's interval
+  - average plumbing ≈ half-interval per hop, ~13s total.
+
+## phase 0: blocking poll (shipped dec 11, 2026)
+
+the hook poll interval has a 5s floor in the runtime; it cannot
+be tightened. so the poll script blocks instead: one invocation
+runs a detection pass, then waits up to 240s
+(`WAKE_POLL_BLOCK_SECONDS`), checking spool dirs every 0.25s and
+re-running the full pass (bridge sync + chain-scan) every 2s
+(`WAKE_POLL_PASS_SECONDS`), waking the moment work appears.
+`WAKE_POLL_BLOCK_SECONDS=0` restores the old single-pass poll.
+
+measured: connector job claimed ~0.9s after submit (detection
+≤0.25s + bridge sync ~0.63s, which runs first in the pass).
+api-submitted jobs and result posts now wait ≤2s instead of ≤5s.
+remaining plumbing ≈ 4-6s average per chain. the 5s interval
+still applies between invocations, so each 240s block cycle has
+a ~5s gap (~2% of the time) where latency briefly returns.
+
+## principle for phases 1-3
+
+push replaces waiting, not state. the spool and the api's sqlite
+aggregation stay the source of truth; every push channel keeps a
+slow reconciliation poll behind it (30-60s), so a missed or
+dropped push degrades to today's latency instead of breaking.
+failure mode of push must always be "slower", never "stuck".
+
+sse over websocket everywhere: every channel here is
+server→client only, and sse reconnects with last-event-id for
+free. no client→server messages means no ws framing, no ping
+protocol of our own (sse comment heartbeats suffice).
+
+## phase 1: bridge push (api → vm)
+
+today bridge sync polls `pending` every pass (2s) and posts
+results when it notices them. push shape:
+
+- api gains `GET /bridge/events` (bridge token auth) as an sse
+  stream: emits `pending` when a signed event is stored, with
+  the event id; heartbeat comment every 15s.
+- bridge becomes a long-lived process holding that connection.
+  on `pending`, fetch + write spool/in + claim as today. result
+  posting triggers off spool/out changes (inotify, or keep
+  piggybacking on the wake-spool pass — already ≤2s).
+- supervision is the hard part: the vm gets replaced and
+  processes die. options: systemd user service with restart
+  (does it survive vm replacement? home persists, units under
+  `~/.config/systemd/user/` persist, but something must start
+  them), or the wake-spool pass checks-and-restarts the bridge
+  daemon each pass (self-healing, no new supervisor). lean:
+  wake-spool pass as supervisor, since it already runs forever.
+- fallback: bridge sync in the pass stays, at the same 2s
+  cadence or slower once push proves out. if the sse connection
+  is down, sync covers it; dedupe already exists (claim +
+  hash re-post), so double delivery is harmless.
+
+gain: api→spool hop ≤2s → ~0.1s. removes 30 pending-fetches/min
+of idle api chatter. cost: one persistent connection to babysit,
+reconnect/backoff logic, bridge daemon lifecycle.
+
+## phase 2: daemon status stream (api → hardchats)
+
+today the daemon polls `/status` (asked to tighten to 1s while a
+chain is active). push shape:
+
+- api gains `GET /status/stream?id=<chain_id>` (machine bearer)
+  as sse: emits the same aggregate `/status` returns, on every
+  turn result / chain-turn report / derived failure. stream
+  closes after a terminal state (done/failed).
+- daemon subscribes on submit, posts on terminal event, falls
+  back to polling if the stream drops before terminal.
+- webhook to the cloudzy box was considered and rejected: needs
+  an inbound endpoint + its own auth story; sse keeps the
+  connection outbound from the daemon, same direction as today.
+
+gain: final-answer hop ≤1s → ~0.1s, and no poll chatter during
+long chains. cost: daemon connection handling in bownser
+(hardchats' code, their call on timing), api holds one stream
+per active chain (trivial at this scale).
+
+## phase 3: page status stream (api → browser)
+
+the bidipoqo page polls status while a job runs. same sse shape
+with the ui session cookie; page falls back to polling on error.
+pure polish — the page is a proof-of-concept surface, not a
+consumer anyone waits on. do last or never.
+
+## what push does not fix
+
+- worker turn latency (~20-25s/turn): model + tool round trips.
+  the only lever is fewer steps per turn, already primed.
+- the wake relay turn: needs → woken worker re-reads chain-status
+  → relays to main agent. a whole model turn to relay. removing
+  it needs runtime support (hook handoff straight to main agent);
+  not ours to build. the main agent re-reads chain-status itself
+  anyway, so the relay is belt-and-suspenders by construction.
+- burst drain: one job per wake, 5s interval gap between hook
+  invocations. a burst of n jobs still drains one worker turn at
+  a time. parallel workers are a different conversation.
+- bridge sync duration (~0.63s) inside the pass, before spool
+  claim: phase 1 removes sync from the claim path entirely.
+
+## expected end state
+
+chain plumbing ~13s average (pre-phase-0) → ~5s (phase 0) →
+~1s (phases 1+2). a chained `/ai` lands around a minute, nearly
+all of it model turns. sub-second was never on the table; there
+is a mind in the loop and minds take a beat.
+
+## decision points for oz
+
+1. phase order: 1 then 2 (lean), or 2 first because hardchats
+   feels it directly?
+2. bridge supervision: wake-spool pass as supervisor (lean) vs
+   systemd user service?
+3. page stream (phase 3): worth it at all?
+4. idle bridge sync cadence once push is live: keep 2s as belt
+   and suspenders, or relax to 30s reconciliation?

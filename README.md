@@ -54,8 +54,10 @@ chmod +x ~/hooks/scripts/wake-spool.sh
 ```
 
 the hook itself is registered by the main agent with the muse hooks
-tools, poll interval 5 seconds, prompt from `hooks/PROMPT.md`. it is
-not registered from the shell.
+tools, poll interval 5 seconds (the runtime floor; the script blocks
+inside each invocation waiting for work, see
+`docs/push-transport-sketch.md` phase 0), prompt from
+`hooks/PROMPT.md`. it is not registered from the shell.
 
 keys: the private key lives at `keys/publisher-private.pem`, mode 600,
 never committed. if you are setting this up fresh, generate a pair:
@@ -121,7 +123,7 @@ python3 harness/harness.py sign \
 ```
 
 this writes a signed event to `~/hooks/spool/in/<id>.json`. the hook
-picks it up within ~5 seconds, the worker verifies it through the
+picks it up within ~a second, the worker verifies it through the
 harness, does the work, and writes the result to
 `~/hooks/spool/out/<id>.json`. poll that file for your id.
 

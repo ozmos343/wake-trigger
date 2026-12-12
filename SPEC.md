@@ -27,8 +27,10 @@ around making that poll cheap, fast, and trustworthy.
   always subvert a tool gate if it wanted to, so pretending the harness
   is a sandbox is theater. the harness's honest job is to prove
   authenticity and extract the message safely.
-- the hook polls the spool every 5 seconds, the minimum hook interval.
-  spool polling is a cheap local-file check.
+- the hook poll interval is 5 seconds, the minimum the runtime
+  allows; the poll script blocks inside each invocation (spool check
+  every 0.25s, full pass every 2s, up to 240s), so detection latency
+  is ~0.25s for spool events. see `docs/push-transport-sketch.md`.
 - results go to a reply spool, atomic writes (temp file then rename), so
   a waiting script polling for its id never reads a half-written file.
 - job types are a closed set. unknown types are rejected, no work done.
@@ -339,8 +341,9 @@ signing is the only place the private key is read.
 - it does not provide a broker. v1 is a spool file. the bridge
   (`bridge/bridge.py`) is a poller, not a persistent connection: it
   pulls pending events from the hub api into the spool and pushes
-  results back, once per hook poll. a persistent subscriber that
-  writes to the spool is v2.
-- it does not wake tacitus by itself. the hook polling the spool every
-  5 seconds is the final hop, and that is a muse runtime mechanism,
-  not something a shell script can trigger directly.
+  results back, once per detection pass (every 2s inside the
+  blocking poll). a persistent subscriber that writes to the spool
+  is v2, sketched in `docs/push-transport-sketch.md`.
+- it does not wake tacitus by itself. the hook's blocking spool poll
+  is the final hop, and that is a muse runtime mechanism, not
+  something a shell script can trigger directly.
