@@ -63,12 +63,14 @@ results when it notices them. push shape:
   posting triggers off spool/out changes (inotify, or keep
   piggybacking on the wake-spool pass — already ≤2s).
 - supervision is the hard part: the vm gets replaced and
-  processes die. options: systemd user service with restart
-  (does it survive vm replacement? home persists, units under
-  `~/.config/systemd/user/` persist, but something must start
-  them), or the wake-spool pass checks-and-restarts the bridge
-  daemon each pass (self-healing, no new supervisor). lean:
-  wake-spool pass as supervisor, since it already runs forever.
+  processes die. options considered: systemd user service with
+  restart (does it survive vm replacement? home persists, units
+  under `~/.config/systemd/user/` persist, but something must
+  start them, and recovery is unverifiable until a replacement
+  happens), or the wake-spool pass checks-and-restarts the
+  bridge daemon each pass (self-healing, no new supervisor,
+  failure domain already shared with the hook). decided dec 11,
+  2026 (oz): the bodge — wake-spool pass supervises the bridge.
 - fallback: bridge sync in the pass stays, at the same 2s
   cadence or slower once push proves out. if the sse connection
   is down, sync covers it; dedupe already exists (claim +
@@ -133,8 +135,9 @@ is a mind in the loop and minds take a beat.
 
 1. phase order: 1 then 2 (lean), or 2 first because hardchats
    feels it directly?
-2. bridge supervision: wake-spool pass as supervisor (lean) vs
-   systemd user service?
+2. ~~bridge supervision: wake-spool pass as supervisor (lean) vs
+   systemd user service?~~ decided dec 11, 2026: the bodge —
+   wake-spool pass supervises.
 3. ~~page stream (phase 3): worth it at all?~~ decided dec 11,
    2026: included, as a rider on phase 2.
 4. idle bridge sync cadence once push is live: keep 2s as belt
