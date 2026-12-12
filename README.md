@@ -216,6 +216,11 @@ result posted exactly once, locked skip).
 - expired and replayed events are rejected. an id may only be used
   once, ever. seen ids live in
   `~/hooks/state/wake-trigger/seen-ids`.
+- `manifest.origin` is a declared submitter label, self-reported and
+  signed with the manifest. it exists so jobs can be attributed
+  (which client sent this?) from the spool, result, and worker
+  report. it is not proof of anything: anyone who can submit can
+  claim any origin. absent origin reads as `unknown`.
 - the private key is the whole trust root. if it leaks, anyone can
   sign valid-looking jobs. rotate it immediately (new pair, new
   public key committed) if you suspect a leak.

@@ -26,6 +26,12 @@ backend routes below; publicly they live under
 - `POST /api/bidipoqo/submit-machine` — machine bearer
   (`BIDIPOQO_SUBMIT_TOKEN`, no session). same signing/storage as
   `/submit`, text cap 20000, for programmatic dispatchers
+  - both submits accept an optional `origin` string in the body:
+    a declared submitter label (e.g. `hardchats`, `bidipoqo-page`),
+    1-64 chars of `[A-Za-z0-9._-]`, signed into the manifest as
+    `manifest.origin` so the job can be attributed from the spool,
+    result, and worker report. self-reported, for tracking, not an
+    auth signal. absent = `unknown`; malformed = 400, nothing queued
 - `GET /api/bidipoqo/payload?id=bp-...` — public. the stored payload
 - `GET /api/bidipoqo/status?id=bp-...` — ui session or machine bearer.
   pending | ok | needs | error. the machine form lets a dispatcher

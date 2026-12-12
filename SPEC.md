@@ -62,7 +62,14 @@ fields:
 - `manifest`: the contract. `inputs` is the list of files / urls the job
   may need to read. `outputs` is the list of files it may write results
   to. a `tools` / `permissions` field is reserved for later and is not
-  enforced in v1.
+  enforced in v1. `origin` is an optional declared label naming who
+  submitted the job (e.g. `hardchats`, `bidipoqo-page`, `connector`),
+  1-64 chars of `[A-Za-z0-9._-]`, validated at sign and verify. it is
+  self-reported, for tracking/debugging, not an auth signal: anyone
+  who can submit can claim any origin. absent origin reads as
+  `unknown`. the worker copies it into the result `details.origin`
+  and names it in its report, so jobs are attributable after the fact
+  (added dec 11, 2026, after unattributable jobs landed in the spool).
 - `payload_url`: where the actual payload lives. host must be the
   configured trusted domain or end in `.<trusted domain>` (default
   `casuconsulto.click`).
