@@ -119,7 +119,7 @@ always write a result to `~/hooks/spool/out/<id>.json`, atomic write
   "started_at": "2026-12-08T03:50:05Z",
   "finished_at": "2026-12-08T03:50:06Z",
   "summary": "done: replied with a one-sentence hello",
-  "details": {},
+  "details": {"origin": "connector"},
   "extra_outputs": []
 }
 ```
@@ -128,3 +128,11 @@ always write a result to `~/hooks/spool/out/<id>.json`, atomic write
 utc. `extra_outputs` lists any additional files written beyond the
 official result. on error, `summary` is the error message and `details`
 carries the failure reason.
+
+origin: the verified manifest may carry `origin`, the declared label
+of who submitted the job (e.g. `hardchats`, `bidipoqo-page`,
+`connector`). it is self-reported, for attribution, not proof. always
+copy it into the result `details` as `details.origin` — `"unknown"`
+when the manifest has no origin — and name it in your completion
+report (e.g. "origin: hardchats"), on error results too, so every job
+that lands in chat can be attributed to its source.
