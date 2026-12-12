@@ -34,6 +34,13 @@ upstash kv is replaced by a local sqlite db under the service dir.
        via /submit-machine and then poll for the result they are
        going to deliver themselves (e.g. the bouncer daemon's /ai).
   GET  /api/bidipoqo/pending — bridge. unclaimed signed events
+  GET  /api/bidipoqo/bridge/events — bridge. sse stream: a `pending`
+       event carrying the event id whenever a signed event is stored
+       (both submit paths), backlog of currently-pending ids on
+       connect, heartbeat comment every 15s. push transport phase 1
+       (dec 11, 2026): the bridge daemon holds this connection so
+       api->spool latency is ~instant; /pending polling stays as the
+       reconciliation fallback. alias: GET /bridge/events.
   POST /api/bidipoqo/claim   — bridge. claim an event id
   POST /api/bidipoqo/result  — bridge. push a worker result back
        (re-posts with changed content are accepted and replace the
@@ -75,6 +82,8 @@ config (env, or /home/ubuntu/bidipoqo/.env via systemd EnvironmentFile):
                                the passcode, same as the vercel _lib.js)
   BIDIPOQO_BRIDGE_TOKEN      — bearer token for the bridge endpoints
                                (required)
+  BIDIPOQO_BRIDGE_HEARTBEAT_SECONDS — bridge sse heartbeat cadence
+                               (default 15)
   BIDIPOQO_SUBMIT_TOKEN      — bearer token for the machine endpoints
                                (/submit-machine, and /status polling;
                                optional, both 401 for machine callers
@@ -103,6 +112,7 @@ the session cookie path is /bidipoqo — it must be a prefix of the
 public request paths (/bidipoqo/api/bidipoqo/*), or the browser
 will not send the cookie back.
 """
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -117,7 +127,7 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 
 MAX_TEXT = 2000
@@ -817,17 +827,140 @@ app.add_middleware(
 )
 
 
-@app.middleware("http")
-async def no_store(request, call_next):
-    """middleware: Cache-Control no-store on every response.
+class NoStoreMiddleware:
+    """pure-asgi middleware: Cache-Control no-store on every response.
 
     payloads, statuses and pending events are per-job state; a cached
     copy would hand a poller a stale pending/result or replay a claimed
-    event.
+    event. pure asgi (not BaseHTTPMiddleware) so the bridge sse stream
+    flushes chunk by chunk instead of being buffered by the middleware
+    layer -- push transport phase 1 depends on that.
     """
-    response = await call_next(request)
-    response.headers["Cache-Control"] = "no-store"
-    return response
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        """stamp no-store onto the response-start message, pass the rest through."""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_no_store(message):
+            if message["type"] == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", [])
+                           if k.lower() != b"cache-control"]
+                headers.append((b"cache-control", b"no-store"))
+                message = dict(message, headers=headers)
+            await send(message)
+
+        await self.app(scope, receive, send_with_no_store)
+
+
+app.add_middleware(NoStoreMiddleware)
+
+# ------------------------------------------------------- bridge push (sse)
+#
+# push transport phase 1 (dec 11, 2026): the bridge daemon holds
+# GET /api/bidipoqo/bridge/events open and this process fans each
+# newly-stored event id out to every subscriber queue. push replaces
+# waiting, not state: sqlite pending/claimed stays the source of
+# truth, the daemon refetches /pending on (re)connect, and the old
+# sync poll remains as reconciliation. a missed push therefore
+# degrades to slower, never stuck.
+#
+# single-process assumption: subscribers live in this process's
+# memory and store_event notifies from the event-loop thread (the
+# submit handlers call it inline). the service runs one uvicorn
+# worker (bidipoqo.service); a second worker would need the fan-out
+# moved into sqlite polling or a broker, which is exactly the
+# complexity push exists to avoid at this scale.
+_bridge_subscribers = set()
+
+
+def notify_pending(event_id):
+    """fan a newly-stored event id out to bridge sse subscribers.
+
+    called by store_event after the event is committed, so a
+    subscriber that reacts by fetching /pending always sees it.
+    queues are unbounded and put_nowait never blocks the submit
+    path; a dead subscriber is dropped here and its stream
+    generator cleans up on disconnect.
+    """
+    for queue in list(_bridge_subscribers):
+        try:
+            queue.put_nowait(event_id)
+        except Exception:
+            _bridge_subscribers.discard(queue)
+
+
+def _pending_event_ids():
+    """ids currently pending and unclaimed, oldest state first.
+
+    same set /pending offers, ids only: the sse backlog on connect,
+    so an event stored while the daemon was disconnected is pushed
+    the moment it reconnects (the daemon also refetches /pending;
+    dedupe makes the overlap harmless).
+    """
+    conn = db()
+    prune(conn)
+    claimed = {row[0] for row in conn.execute("SELECT id FROM claimed").fetchall()}
+    ids = []
+    for (event_id,) in conn.execute("SELECT id FROM pending").fetchall():
+        if event_id in claimed:
+            continue
+        if kv_get(conn, "events", event_id):
+            ids.append(event_id)
+    conn.close()
+    return ids
+
+
+def _bridge_heartbeat_seconds():
+    """sse heartbeat cadence: BIDIPOQO_BRIDGE_HEARTBEAT_SECONDS, default 15.
+
+    the heartbeat comment keeps caddy/uvicorn from idling the
+    connection out and lets the daemon watchdog (45s of silence =
+    reconnect) tell a dead connection from a quiet one.
+    """
+    try:
+        value = float(env("BIDIPOQO_BRIDGE_HEARTBEAT_SECONDS") or 15)
+    except (TypeError, ValueError):
+        return 15.0
+    return value if value > 0 else 15.0
+
+
+def _sse_pending(event_id):
+    """one sse `pending` frame carrying the event id as json data."""
+    return "event: pending\ndata: %s\n\n" % json.dumps({"id": event_id})
+
+
+async def _bridge_event_stream(request):
+    """sse generator: connected comment, pending backlog, live pending
+    events, heartbeat comments between. unregisters on disconnect.
+
+    multiple subscribers are fine (each gets its own queue and the
+    full fan-out); in practice there is one bridge daemon. client
+    disconnect surfaces as task cancellation or is_disconnected,
+    either way the finally drops the queue so notify_pending never
+    accumulates dead subscribers.
+    """
+    queue = asyncio.Queue()
+    _bridge_subscribers.add(queue)
+    heartbeat = _bridge_heartbeat_seconds()
+    try:
+        yield ": connected\n\n"
+        for event_id in _pending_event_ids():
+            yield _sse_pending(event_id)
+        while True:
+            if await request.is_disconnected():
+                break
+            try:
+                event_id = await asyncio.wait_for(queue.get(), timeout=heartbeat)
+                yield _sse_pending(event_id)
+            except asyncio.TimeoutError:
+                yield ": heartbeat\n\n"
+    finally:
+        _bridge_subscribers.discard(queue)
 
 
 def err(status, message):
@@ -1025,6 +1158,9 @@ def store_event(text, origin=None, policy=None):
     conn.commit()
     record_chain(conn, chain, origin=origin)
     conn.close()
+    # push transport phase 1: wake bridge sse subscribers. after the
+    # commit, so their /pending refetch always sees this event.
+    notify_pending(event_id)
     return event_id
 
 
@@ -1115,6 +1251,31 @@ async def status(request: Request):
                "chain_state": view["state"], "chain": view["chain"],
                "answer": view["answer"], "needs": view["needs"],
                "proof": view["proof"], "error": view["error"]})
+
+
+@app.get("/api/bidipoqo/bridge/events")
+@app.get("/bridge/events")
+async def bridge_events(request: Request):
+    """GET /api/bidipoqo/bridge/events -- bridge-authed sse push stream.
+
+    push transport phase 1: emits `event: pending` with {"id": ...}
+    whenever store_event queues a signed event (both submit paths),
+    preceded on connect by a backlog frame per currently-pending id
+    and punctuated by `: heartbeat` comments every
+    BIDIPOQO_BRIDGE_HEARTBEAT_SECONDS (default 15). the bridge daemon
+    reacts by fetching /pending and claiming exactly as sync does;
+    the stream carries ids only, never event bodies, so the signed
+    event still moves through the one audited pending/claim path.
+    /bridge/events is an alias for the same handler. no bridge token
+    configured means nobody is authed (fail closed, like pending).
+    """
+    if not authed_bridge(request):
+        return err(401, "unauthorized")
+    return StreamingResponse(
+        _bridge_event_stream(request),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/bidipoqo/pending")

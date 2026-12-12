@@ -48,6 +48,16 @@ class FakeJSONResponse:
         self.headers = {}
 
 
+class FakeStreamingResponse:
+    """stand-in for starlette StreamingResponse: keeps the body iterator."""
+
+    def __init__(self, content=None, media_type=None, headers=None):
+        self.status_code = 200
+        self.body_iterator = content
+        self.media_type = media_type
+        self.headers = headers or {}
+
+
 class FakeFastAPI:
     """stand-in for FastAPI: decorators register nothing, return the fn."""
 
@@ -73,6 +83,7 @@ def install_stubs():
     fastapi.Request = object
     responses = types.ModuleType("fastapi.responses")
     responses.JSONResponse = FakeJSONResponse
+    responses.StreamingResponse = FakeStreamingResponse
     starlette = types.ModuleType("starlette")
     cors = types.ModuleType("starlette.middleware.cors")
     cors.CORSMiddleware = object
@@ -96,10 +107,15 @@ class FakeRequest:
         self.cookies = cookies or {}
         self.query_params = query or {}
         self._body = json.dumps(body).encode("utf-8") if body is not None else b""
+        self.disconnected = False
 
     async def body(self):
         """raw request body bytes, as starlette's Request.body returns."""
         return self._body
+
+    async def is_disconnected(self):
+        """sse stream poll point; tests flip .disconnected to end a stream."""
+        return self.disconnected
 
 
 def load_app(data_dir):
@@ -479,6 +495,83 @@ def main():
             agg["state"] == "failed" and "turn 2" in agg["error"],
             repr(agg),
         )
+
+        # ---- bridge push sse: auth, backlog, live emit, heartbeat ----
+        resp = asyncio.run(app.bridge_events(FakeRequest()))
+        check("bridge events no auth: 401", resp.status_code == 401,
+              repr(getattr(resp, "content", resp)))
+        resp = asyncio.run(app.bridge_events(
+            FakeRequest(headers={"Authorization": "Bearer wrong-token"})))
+        check("bridge events wrong token: 401", resp.status_code == 401,
+              repr(getattr(resp, "content", resp)))
+
+        async def sse_scenario():
+            """drive one stream: connected, backlog, live emit, heartbeat, drop."""
+            os.environ["BIDIPOQO_BRIDGE_HEARTBEAT_SECONDS"] = "0.05"
+            try:
+                req = FakeRequest(headers=bridge)
+                resp = await app.bridge_events(req)
+                assert resp.status_code == 200, resp.status_code
+                assert resp.media_type == "text/event-stream", resp.media_type
+                stream = resp.body_iterator
+                first = await asyncio.wait_for(stream.__anext__(), 2)
+                assert first.startswith(": connected"), first
+                # backlog: earlier submits in this suite are still
+                # pending (nothing claimed them), so pending frames
+                # arrive before any live emit. drain until heartbeat.
+                backlog_ids = []
+                while True:
+                    chunk = await asyncio.wait_for(stream.__anext__(), 2)
+                    if chunk.startswith(": heartbeat"):
+                        break
+                    assert chunk.startswith("event: pending"), chunk
+                    backlog_ids.append(json.loads(chunk.split("data: ", 1)[1])["id"])
+                # live emit via notify_pending (store_event's hook)
+                app.notify_pending("bp-20261212-050000-live01")
+                chunk = await asyncio.wait_for(stream.__anext__(), 2)
+                assert "bp-20261212-050000-live01" in chunk, chunk
+                # disconnect ends the generator and unregisters
+                req.disconnected = True
+                try:
+                    while True:
+                        await asyncio.wait_for(stream.__anext__(), 2)
+                except StopAsyncIteration:
+                    pass
+                assert not app._bridge_subscribers, app._bridge_subscribers
+                return backlog_ids
+            finally:
+                del os.environ["BIDIPOQO_BRIDGE_HEARTBEAT_SECONDS"]
+
+        backlog = asyncio.run(sse_scenario())
+        check("bridge events: connected + backlog + live emit + heartbeat + disconnect",
+              isinstance(backlog, list), repr(backlog))
+
+        if os.path.isfile(key_path):
+            # store_event emits: a fresh submit while subscribed lands
+            # as a pending frame carrying the new id
+            async def store_emit_scenario():
+                req = FakeRequest(headers=bridge)
+                resp = await app.bridge_events(req)
+                stream = resp.body_iterator
+                await asyncio.wait_for(stream.__anext__(), 2)  # connected
+                submitted = await app.submit_machine(FakeRequest(
+                    headers=machine,
+                    body={"text": "push me", "origin": "hardchats"}))
+                new_id = submitted.content["id"]
+                seen = []
+                for _ in range(50):
+                    chunk = await asyncio.wait_for(stream.__anext__(), 2)
+                    if chunk.startswith("event: pending"):
+                        seen.append(json.loads(chunk.split("data: ", 1)[1])["id"])
+                        if new_id in seen:
+                            break
+                req.disconnected = True
+                await stream.aclose()
+                return new_id, seen
+
+            new_id, seen = asyncio.run(store_emit_scenario())
+            check("store_event emits pending frame with the new id",
+                  new_id in seen, repr(seen))
 
         # machine token unset: machine auth fails closed, ui unaffected
         del os.environ["BIDIPOQO_SUBMIT_TOKEN"]
