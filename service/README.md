@@ -61,11 +61,14 @@ backend routes below; publicly they live under
 
 payloads live at `https://api.casuconsulto.click/bidipoqo/api/bidipoqo/payload?id=...`.
 host is `api.casuconsulto.click`, which passes the harness host check
-(ends with `.casuconsulto.click`). cors allows two origins,
-`https://casuconsulto.click` (hub page) and
-`https://bidipoqo.casuconsulto.click` (submission page), with
-credentials. the session cookie path is `/bidipoqo`, so the browser
-sends it back on the public `/bidipoqo/*` requests.
+(ends with `.casuconsulto.click`). cors allows the consumer origins
+in `ALLOWED_ORIGINS` in `app.py` (hub page, submission page,
+la.playa + its preview), with credentials. standing rule (oz,
+dec 11, 2026): every project that uses bidipoqo from a browser
+surface gets its origin (prod + preview) added to `ALLOWED_ORIGINS`
+as part of wiring it up, then redeploy. the session cookie path is
+`/bidipoqo`, so the browser sends it back on the public
+`/bidipoqo/*` requests.
 
 storage is sqlite (`data/bidipoqo.db`, ttl 3600 on payloads, events,
 and results, pruned on access) — upstash kv replaced by a local db.

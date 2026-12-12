@@ -105,9 +105,11 @@ config (env, or /home/ubuntu/bidipoqo/.env via systemd EnvironmentFile):
 
 fails closed at startup: if the passcode hash (or fallback passcode),
 the bridge token, or the publisher key is missing/unreadable, it logs
-which are missing and exits non-zero. cors allows two origins,
-https://casuconsulto.click (hub page) and
-https://bidipoqo.casuconsulto.click (submission page), with credentials.
+which are missing and exits non-zero. cors allows the consumer
+origins in ALLOWED_ORIGINS (hub page, submission page, la.playa +
+its preview), with credentials. standing rule (oz, dec 11, 2026):
+every project that uses bidipoqo from a browser surface gets its
+origin added to ALLOWED_ORIGINS as part of wiring it up.
 the session cookie path is /bidipoqo — it must be a prefix of the
 public request paths (/bidipoqo/api/bidipoqo/*), or the browser
 will not send the cookie back.
@@ -152,7 +154,15 @@ MAX_CHAIN_DEADLINE_SECONDS = 86400
 # chain deadline plus this grace, so a slow chain never reads pending
 # because its turn-1 result expired.
 CHAIN_RETENTION_GRACE_SECONDS = 3600
-ALLOWED_ORIGINS = ["https://casuconsulto.click", "https://bidipoqo.casuconsulto.click"]
+# browser consumers, with credentials. standing rule (oz, dec 11,
+# 2026): wiring a project up to bidipoqo includes adding its origin
+# here (prod + preview) and redeploying.
+ALLOWED_ORIGINS = [
+    "https://casuconsulto.click",
+    "https://bidipoqo.casuconsulto.click",
+    "https://tunes.casuconsulto.click",
+    "https://tunes.preview.casuconsulto.click",
+]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
