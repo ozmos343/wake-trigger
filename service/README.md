@@ -47,6 +47,11 @@ backend routes below; publicly they live under
   the result it will deliver itself (the bouncer daemon's `/ai`
   command: the worker only answers, the daemon posts)
 - `GET /api/bidipoqo/pending` — bridge. unclaimed signed events
+- `GET /api/bidipoqo/bridge/events` — bridge. sse push stream
+  (phase 1, dec 11, 2026): `pending` frame with the event id on
+  every store, backlog on connect, 15s heartbeat. alias
+  `GET /bridge/events`. the bridge daemon holds it open; ids only,
+  signed events still move through pending/claim
 - `POST /api/bidipoqo/claim` — bridge. claim an event id
 - `POST /api/bidipoqo/result` — bridge. push a worker result back
   (hash re-posts replace a turn; chain turns aggregate server-side)
@@ -64,9 +69,11 @@ sends it back on the public `/bidipoqo/*` requests.
 
 storage is sqlite (`data/bidipoqo.db`, ttl 3600 on payloads, events,
 and results, pruned on access) — upstash kv replaced by a local db.
-the vm bridge (`../bridge/bridge.py`) polls this base url instead of
-the hub; its `DEFAULT_BASE_URL` is
-`https://api.casuconsulto.click/bidipoqo`.
+the vm bridge (`../bridge/bridge.py`) talks to this base url instead
+of the hub; its `DEFAULT_BASE_URL` is
+`https://api.casuconsulto.click/bidipoqo`. daemon mode holds the
+bridge/events sse stream; sync mode is the reconciliation poll
+behind it.
 
 ## config
 

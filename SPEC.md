@@ -179,8 +179,12 @@ concrete pipeline; the hook worker prompt describes the same steps.
 ~/hooks/spool/out/         # official results: <id>.json
 ~/hooks/spool/rejected/    # events that failed validation, for inspection
 ~/hooks/state/wake-trigger/seen-ids  # one id per line, append-only
-~/hooks/state/wake-trigger/bridge-uploaded  # result ids already pushed to the hub
-~/hooks/state/wake-trigger/bridge.lock  # flock lockfile for bridge sync
+~/hooks/state/wake-trigger/bridge-uploaded  # result ids + hashes already pushed
+~/hooks/state/wake-trigger/bridge.lock  # flock serializing bridge work units
+~/hooks/state/wake-trigger/bridge-daemon.pid  # bridge daemon pid (supervisor)
+~/hooks/state/wake-trigger/bridge-daemon.log  # bridge daemon log
+~/hooks/state/wake-trigger/bridge-daemon.off  # kill-switch file, if present
+~/hooks/state/wake-trigger/bridge-last-sync  # epoch of last reconciliation sync
 ```
 
 writes are atomic everywhere: write to a temp file in the same directory,
@@ -210,8 +214,15 @@ lists any additional files written beyond the official result.
 script: `hooks/wake-spool.sh`, live copy at `~/hooks/scripts/wake-spool.sh`.
 
 - `#!/usr/bin/env bash`, `set -euo pipefail`, `source "$HATCH_HOOK_RUNTIME"`.
-- polls `~/hooks/spool/in/` for the oldest `*.json`.
-- if none: `silent "no spool jobs"`.
+- blocks inside each invocation (240s budget, spool check 0.25s,
+  full pass every 2s); the 5s hook interval is the runtime floor.
+- each pass, claim-first: supervise the bridge daemon (restart it
+  detached if its pidfile is dead and no kill switch is set — the
+  bodge, oz's call), chain-scan for needs/failed wakes, claim the
+  oldest `~/hooks/spool/in/*.json`, then conditional reconciliation
+  bridge sync (30s cadence while the daemon is healthy, every pass
+  while it is not).
+- if no job and no chain needs: `silent "no spool jobs"`.
 - if one: claims it by moving it to `~/hooks/spool/processing/<id>.json`,
   then `wake "wake-trigger job <id>"` with the event json as payload.
 - the hook script itself does no verification. verification is the
@@ -229,33 +240,54 @@ manifest.
 the spool lives on this vm (`~/hooks/spool/in|out`) and the bidipoqo
 api runs on the ec2 box, mounted under /bidipoqo on the
 general-purpose api router (`https://api.casuconsulto.click/bidipoqo`) —
-neither can see the other's filesystem. the bridge closes that gap: a
-vm-side poller (`bridge/bridge.py`, python3 stdlib only) that the hook
-runs best-effort at the top of every poll. the api used to run on
+neither can see the other's filesystem. the bridge closes that gap
+(`bridge/bridge.py`, python3 stdlib only). the api used to run on
 vercel as hub serverless functions; it moved to the ec2 box dec 9,
 2026, because the hub hit vercel's hobby 12-function cap and oz
 decided there was no need to use vercel for this.
 
-flow, one `sync` run:
+two modes, one set of internals (pull / chain-turn report / result
+push), so the paths cannot drift:
+
+- `daemon` (push transport phase 1, dec 11, 2026): long-lived
+  process holding `GET /api/bidipoqo/bridge/events` (sse, bridge
+  token) open. the api emits a `pending` frame with the event id on
+  every store, backlog frames on connect, heartbeat comments every
+  15s. on a frame the daemon pulls exactly as sync does. a watcher
+  thread polls the spool/out + spool/processing signature every
+  0.25s and posts results / chain-turn reports on change.
+  reconnect backoff 1s doubling, cap 30s; refetch pending on every
+  (re)connect; 45s of sse silence is a dead connection. supervised
+  by the wake-spool pass (the bodge): pidfile check each pass,
+  restart detached if dead. kill switch `WAKE_BRIDGE_DAEMON=off`
+  or the `bridge-daemon.off` state file.
+- `sync`: one reconciliation pass, run by the hook when the last
+  sync is ≥30s old or the daemon is unhealthy. push replaces
+  waiting, not state: a dead daemon degrades to poll latency,
+  never stuck.
+
+flow, one work unit (either mode):
 
 1. read the bridge token from `~/.config/bidipoqo/bridge.json`
-   (mode 600, `{"token": "..."}`), written by the hub worker. a
-   missing, unreadable, or token-less file is a clean no-op, exit 0.
-2. take a flock lock on `~/hooks/state/wake-trigger/bridge.lock`.
-   if another sync is already running, skip, exit 0.
+   (mode 600, `{"token": "..."}`). a missing, unreadable, or
+   token-less file is a clean no-op, exit 0.
+2. take a flock lock on `~/hooks/state/wake-trigger/bridge.lock`
+   (sync skips if busy; daemon work units wait briefly).
 3. `GET https://api.casuconsulto.click/bidipoqo/api/bidipoqo/pending`
    with `Authorization: Bearer <token>`, timeout 5s. response is
    `{ok, events: [signed event json, ...]}`.
 4. for each event, atomic-write it to `~/hooks/spool/in/<id>.json`
    (temp file then rename), then `POST /api/bidipoqo/claim {id}`
    with the same auth. events with unsafe ids are skipped.
-5. scan `~/hooks/spool/out/` for result files whose id is not in
-   `~/hooks/state/wake-trigger/bridge-uploaded` (one id per line,
-   append-only) and `POST` each to `/api/bidipoqo/result
-   {id, result}` with the same auth, appending the id to
-   `bridge-uploaded` on success.
+5. report chain turns claimed locally to `/api/bidipoqo/chain-turn`,
+   once per job id (`bridge-chain-reported`).
+6. scan `~/hooks/spool/out/` for result files whose content hash
+   differs from `~/hooks/state/wake-trigger/bridge-uploaded`
+   (`<id> <sha256>` lines) and `POST` each to `/api/bidipoqo/result
+   {id, result, chain?, origin?}` with the same auth, recording the
+   hash on success.
 
-failure behaviour: the bridge always exits 0 and never raises. total
+failure behaviour: sync always exits 0 and never raises. total
 budget ~10s; any error fails silent (stderr only). the hook calls it
 as `python3 <repo>/bridge/bridge.py sync || true`, so a bridge
 failure can never break a poll. no secrets live in the script — the
@@ -338,12 +370,11 @@ signing is the only place the private key is read.
   and stated plainly.
 - it does not encrypt the payload. signing is the protection, and
   secrecy was never the requirement.
-- it does not provide a broker. v1 is a spool file. the bridge
-  (`bridge/bridge.py`) is a poller, not a persistent connection: it
-  pulls pending events from the hub api into the spool and pushes
-  results back, once per detection pass (every 2s inside the
-  blocking poll). a persistent subscriber that writes to the spool
-  is v2, sketched in `docs/push-transport-sketch.md`.
+- it does not provide a broker. the spool file is the queue; the
+  bridge daemon's sse connection is transport only, with the sync
+  poll as reconciliation behind it (`docs/push-transport-sketch.md`
+  phase 1, shipped dec 11, 2026). sqlite pending/claimed and the
+  spool stay the source of truth.
 - it does not wake tacitus by itself. the hook's blocking spool poll
   is the final hop, and that is a muse runtime mechanism, not
   something a shell script can trigger directly.

@@ -1,11 +1,14 @@
 # tests
 
-run: `python3 tests/test-harness.py`
-run: `python3 tests/test-bridge.py`
+run: `python3 tests/test-harness.py` (includes hook supervisor +
+reconciliation cadence against a stub bridge)
+run: `python3 tests/test-bridge.py` (fake hub incl. sse endpoint;
+sync round trip plus daemon: pending pull, spool-change push,
+single-instance refusal, reconnect refetch, kill switches)
 run: `python3 tests/test-service.py` (stubs fastapi, which only lives
 in the ec2 venv, and calls the service endpoint coroutines directly;
-covers the /status auth matrix — ui session and machine bearer, and
-chain aggregation/policy)
+covers the /status auth matrix — ui session and machine bearer,
+chain aggregation/policy, and bridge sse auth/backlog/emit/heartbeat)
 run: `python3 tests/test-connector.py` (connector chaining: policy,
 submit turn-1 linkage, local aggregation, continue + refusals;
 temp spool, real harness signing)

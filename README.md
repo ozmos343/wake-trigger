@@ -29,7 +29,7 @@ SPEC.md               settled architecture
 README.md             this file
 harness/harness.py    sign + verify, python3 stdlib only, openssl for ed25519
 harness/worker.py     run a verified job, write the result atomically to spool/out/
-bridge/bridge.py      vm-side poller: hub api <-> spool (pending/claim/result)
+bridge/bridge.py      vm-side bridge: hub api <-> spool (sse daemon + sync)
 hooks/wake-spool.sh   hook poll script (live copy: ~/hooks/scripts/wake-spool.sh)
 hooks/PROMPT.md       fixed worker instruction, registered with the hook
 keys/publisher-public.pem   committed. the private key is NOT in git.
@@ -175,8 +175,13 @@ the spool lives on this vm and the bidipoqo api runs on the ec2 box,
 mounted under /bidipoqo on the general-purpose api router
 (`https://api.casuconsulto.click/bidipoqo`), so the web form's events
 cannot land in `~/hooks/spool/in/` directly. the bridge closes the
-gap: `bridge/bridge.py sync`, run best-effort by the hook at the top
-of every poll, before the spool check. the api used to run on vercel
+gap: `bridge/bridge.py daemon` holds the api's sse stream
+(`/api/bidipoqo/bridge/events`) and pulls on `pending` frames,
+pushing results on spool change; the hook pass supervises it (the
+bodge) and runs `bridge/bridge.py sync` as 30s reconciliation
+behind it, claim-first so connector jobs never wait on a sync
+round trip. push transport phase 1, dec 11, 2026; see
+`docs/push-transport-sketch.md`. the api used to run on vercel
 as hub serverless functions; it moved to the ec2 box dec 9, 2026,
 because the hub hit vercel's hobby 12-function cap and oz decided
 there was no need to use vercel for this. see `service/README.md`
@@ -201,8 +206,9 @@ for the service itself.
   stderr only. the hook can never break because of the bridge.
 
 test it: `python3 tests/test-bridge.py` drives it against a local
-fake hub (15 checks: no-config no-op, wrong token, round trip, hash
-re-post, chain enrichment, locked skip).
+fake hub (26 checks: no-config no-op, wrong token, round trip, hash
+re-post, chain enrichment, locked skip, daemon sse pull/push,
+single-instance refusal, reconnect refetch, kill switches).
 
 ## chaining
 

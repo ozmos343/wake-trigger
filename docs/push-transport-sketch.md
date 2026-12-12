@@ -1,8 +1,8 @@
 # push transport sketch
 
-status: sketch (dec 11, 2026). phase 0 shipped; phases 1-3 are
-proposals awaiting oz's call. nothing here changes the signed
-event, the spool, or the chain contract — push is transport only.
+status: phase 0 + phase 1 shipped (dec 11, 2026); phases 2-3 are
+proposals. nothing here changes the signed event, the spool, or
+the chain contract — push is transport only.
 
 ## where the time goes
 
@@ -80,6 +80,44 @@ gain: api→spool hop ≤2s → ~0.1s. removes 30 pending-fetches/min
 of idle api chatter. cost: one persistent connection to babysit,
 reconnect/backoff logic, bridge daemon lifecycle.
 
+### phase 1 as built (dec 11, 2026)
+
+shipped as sketched, with these specifics/deviations:
+
+- endpoint is `GET /api/bidipoqo/bridge/events` (the sketch's
+  `/bridge/events` was shorthand; `/bridge/events` is registered
+  as an alias). frames carry ids only; signed events still move
+  through pending/claim. backlog frames on connect plus daemon
+  refetch on (re)connect; dedupe makes the overlap harmless.
+- sync phases (pull/report/push) extracted and shared by sync and
+  daemon modes — no forked logic. daemon watcher polls the
+  spool/out + spool/processing signature every 0.25s (no inotify;
+  signature poll was clean enough) and posts results/chain-turn
+  reports on change.
+- claim-first pass ordering and 30s reconciliation cadence landed
+  with it (decision 4): supervisor, chain-scan, claim, conditional
+  sync. sync runs every pass while the daemon is unhealthy.
+- kill switch is `WAKE_BRIDGE_DAEMON=off` plus a state file
+  `bridge-daemon.off` — addition beyond the sketch, because the
+  hook process env is not operator-controllable and fallback
+  testing needs a live switch. supervisor honors both.
+- no-store middleware became pure asgi so the sse stream flushes
+  instead of buffering behind BaseHTTPMiddleware.
+- operational catch: uvicorn graceful shutdown waited on the open
+  sse connection and api restarts hung ~90s until systemd
+  hard-killed. `--timeout-graceful-shutdown 5` in the unit;
+  restart now ~7s, daemon reconnects + refetches.
+- measured live: connector job claimed 0.26s after submit
+  (was ~0.9s sync-first); daemon auto-started by supervisor,
+  sse connected ~1s later; killed daemon restarted in 2.2s
+  (~one pass cadence); api restart → daemon reconnected 1s after
+  stream end; off-file fallback: daemon stopped, supervisor did
+  not restart it, connector job completed and posted via
+  reconciliation sync, daemon back 3.5s after switch removal;
+  chained needs probe done in 38.8s end to end. suites: service
+  40/40, bridge 26/26, harness 61/61, connector 39/39,
+  chain-scan 15/15.
+
 ## phase 2: daemon status stream (api → hardchats)
 
 today the daemon polls `/status` (asked to tighten to 1s while a
@@ -133,12 +171,15 @@ is a mind in the loop and minds take a beat.
 
 ## decision points for oz
 
-1. phase order: 1 then 2 (lean), or 2 first because hardchats
-   feels it directly?
+1. ~~phase order: 1 then 2 (lean), or 2 first because hardchats
+   feels it directly?~~ decided dec 11, 2026: phase 1 first,
+   built same night.
 2. ~~bridge supervision: wake-spool pass as supervisor (lean) vs
    systemd user service?~~ decided dec 11, 2026: the bodge —
    wake-spool pass supervises.
 3. ~~page stream (phase 3): worth it at all?~~ decided dec 11,
    2026: included, as a rider on phase 2.
-4. idle bridge sync cadence once push is live: keep 2s as belt
-   and suspenders, or relax to 30s reconciliation?
+4. ~~idle bridge sync cadence once push is live: keep 2s as belt
+   and suspenders, or relax to 30s reconciliation?~~ decided
+   dec 11, 2026: 30s reconciliation + claim-first ordering,
+   shipped with phase 1.
