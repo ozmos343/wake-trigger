@@ -103,7 +103,9 @@ per active chain (trivial at this scale).
 the bidipoqo page polls status while a job runs. same sse shape
 with the ui session cookie; page falls back to polling on error.
 pure polish — the page is a proof-of-concept surface, not a
-consumer anyone waits on. do last or never.
+consumer anyone waits on. included per oz (dec 11, 2026) as a
+rider on phase 2: same status-stream endpoint, session auth
+added alongside machine bearer, never a standalone build.
 
 ## what push does not fix
 
@@ -133,6 +135,7 @@ is a mind in the loop and minds take a beat.
    feels it directly?
 2. bridge supervision: wake-spool pass as supervisor (lean) vs
    systemd user service?
-3. page stream (phase 3): worth it at all?
+3. ~~page stream (phase 3): worth it at all?~~ decided dec 11,
+   2026: included, as a rider on phase 2.
 4. idle bridge sync cadence once push is live: keep 2s as belt
    and suspenders, or relax to 30s reconciliation?
