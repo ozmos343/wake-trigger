@@ -20,9 +20,13 @@ upstash kv is replaced by a local sqlite db under the service dir.
        BIDIPOQO_SUBMIT_TOKEN, no session cookie). same signing/storage
        code path as /submit, type hardcoded freeform, text cap 20000.
   GET  /api/bidipoqo/payload?id=bp-... — public. the stored payload json
-  GET  /api/bidipoqo/status?id=bp-...  — authed. pending | ok | needs | error
+  GET  /api/bidipoqo/status?id=bp-...  — ui session or machine bearer
+       (BIDIPOQO_SUBMIT_TOKEN). pending | ok | needs | error
        ("needs" = a turn returned status ok but details.done false —
-       the chain is still running, not finished)
+       the chain is still running, not finished). the machine form is
+       for programmatic dispatchers that submit via /submit-machine and
+       then poll for the result they are going to deliver themselves
+       (e.g. the bouncer daemon's /ai command).
   GET  /api/bidipoqo/pending — bridge. unclaimed signed events
   POST /api/bidipoqo/claim   — bridge. claim an event id
   POST /api/bidipoqo/result  — bridge. push a worker result back
@@ -41,9 +45,10 @@ config (env, or /home/ubuntu/bidipoqo/.env via systemd EnvironmentFile):
                                the passcode, same as the vercel _lib.js)
   BIDIPOQO_BRIDGE_TOKEN      — bearer token for the bridge endpoints
                                (required)
-  BIDIPOQO_SUBMIT_TOKEN      — bearer token for the machine submit
-                               endpoint (optional; /submit-machine
-                               401s without it)
+  BIDIPOQO_SUBMIT_TOKEN      — bearer token for the machine endpoints
+                               (/submit-machine, and /status polling;
+                               optional, both 401 for machine callers
+                               without it)
   BIDIPOQO_PUBLISHER_PRIVATE_KEY — path to the ed25519 publisher pem
                                (default ./publisher-private.pem, mode 600)
   BIDIPOQO_PUBLIC_BASE       — public base url for payload urls
@@ -317,13 +322,17 @@ def authed_bridge(request):
 
 
 def authed_machine(request):
-    # machine submit only: bearer token from env, read per request.
+    # machine endpoints only: bearer token from env, read per request.
     # no session cookie is accepted here.
-    """machine-submit auth: Bearer BIDIPOQO_SUBMIT_TOKEN only.
+    """machine auth: Bearer BIDIPOQO_SUBMIT_TOKEN only.
 
-    deliberately separate from ui and bridge auth: a leaked submit
-    token can queue freeform jobs but cannot read results or claim
-    events, and no session cookie is accepted on this path.
+    deliberately separate from ui and bridge auth, and no session
+    cookie is accepted on this path. guards /submit-machine and,
+    alongside ui auth, /status: a dispatcher that queues a job with
+    this token may poll that job's result so it can deliver the
+    answer itself. a leaked token can therefore queue freeform jobs
+    and read job results by id, but still cannot claim events or
+    push results (bridge auth).
     """
     token = env("BIDIPOQO_SUBMIT_TOKEN")
     if not token:
@@ -634,7 +643,13 @@ async def payload(request: Request):
 
 @app.get("/api/bidipoqo/status")
 async def status(request: Request):
-    """GET /api/bidipoqo/status?id=bp-... -- ui-authed job status.
+    """GET /api/bidipoqo/status?id=bp-... -- job status, ui or machine authed.
+
+    ui session (cookie or session bearer) or machine bearer
+    (BIDIPOQO_SUBMIT_TOKEN): the machine form lets a programmatic
+    dispatcher that submitted via /submit-machine poll for the result
+    it will deliver itself (the bouncer daemon's /ai command does
+    exactly this -- the worker only answers, the daemon posts).
 
     pending until a result is pushed back by the bridge, then ok /
     error from the result, with one chain-aware twist: status ok but
@@ -644,7 +659,7 @@ async def status(request: Request):
     and a follow-up turn to verify. "needs" means the chain is still
     running, not finished; clients must keep polling / expect a new turn.
     """
-    if not authed_ui(request):
+    if not (authed_ui(request) or authed_machine(request)):
         return err(401, "unauthorized")
     event_id = request.query_params.get("id", "")
     if not valid_id(event_id):
