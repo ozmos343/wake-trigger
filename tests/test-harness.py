@@ -437,6 +437,44 @@ def main():
         check("reject payload over 100000 bytes",
               r.returncode == 3 and "too large" in r.stderr, r.stderr.strip())
 
+        # 15. manifest.origin: declared submitter label, signed with the
+        # manifest. well-formed origin verifies and round-trips; absent
+        # origin verifies exactly as before (backward compatible);
+        # malformed origin is rejected at verify even hand-signed, and
+        # the sign cli refuses to sign one.
+        origin_manifest = dict(manifest, origin="hardchats")
+        ev = make_event("wt-test-022", "freeform", payload_url, origin_manifest)
+        r = verify_event(ev, state, record=False)
+        got_origin = None
+        if r.returncode == 0:
+            try:
+                got_origin = json.loads(r.stdout)["manifest"].get("origin")
+            except Exception:
+                pass
+        check("manifest.origin verifies and round-trips",
+              r.returncode == 0 and got_origin == "hardchats", r.stderr.strip())
+        for bad_origin in ("", "has space", "slash/origin", "x" * 65, 42, None):
+            bad_manifest = dict(manifest, origin=bad_origin)
+            ev = make_event("wt-test-023", "freeform", payload_url, bad_manifest)
+            r = verify_event(ev, state, record=False)
+            check("reject malformed manifest.origin %r" % (bad_origin,),
+                  r.returncode == 3 and "origin" in r.stderr, r.stderr.strip())
+        check("valid_origin charset/length rule",
+              H.valid_origin("bidipoqo-page") and H.valid_origin("a.b_c-1")
+              and not H.valid_origin("") and not H.valid_origin("a b")
+              and not H.valid_origin("x" * 65) and not H.valid_origin(None))
+        # sign cli refuses a malformed origin (nothing written)
+        bad_manifest_path = os.path.join(tmp, "bad-origin-manifest.json")
+        with open(bad_manifest_path, "w") as f:
+            json.dump(dict(manifest, origin="bad origin!"), f)
+        r = subprocess.run(
+            [sys.executable, HARNESS, "sign", "--type", "freeform",
+             "--manifest", bad_manifest_path, "--payload-url", payload_url,
+             "--private-key", PRIV, "--out-dir", os.path.join(tmp, "spool")],
+            capture_output=True, text=True, env=os.environ.copy())
+        check("sign cli refuses malformed manifest.origin",
+              r.returncode == 2 and "origin" in r.stderr, r.stderr.strip())
+
         httpd.shutdown()
 
     print("\n%d passed, %d failed" % (PASS, FAIL))

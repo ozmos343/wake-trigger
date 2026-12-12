@@ -18,8 +18,9 @@ verify order is the security model, do not reorder:
      MAX_PAYLOAD_BYTES (100000) raw bytes.
   3. verify the ed25519 signature over canonical json of
      {id, type, timestamp, expires_at, manifest, payload_url}.
-  4. check id / timestamp / expiry / replay (seen-ids list), and that
-     the manifest inputs/outputs are lists.
+  4. check id / timestamp / expiry / replay (seen-ids list), that
+     the manifest inputs/outputs are lists, and that manifest.origin,
+     when present, is a well-formed origin string (see valid_origin).
   5. print verified {id, type, manifest, payload, payload_url} on stdout.
 """
 
@@ -27,6 +28,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -41,6 +43,24 @@ TRUSTED_DOMAIN_CONFIG = "~/.config/wake-trigger/config.json"
 MAX_FUTURE_SKEW_SECONDS = 600
 DEFAULT_TTL_SECONDS = 3600
 MAX_PAYLOAD_BYTES = 100000
+# manifest.origin: who/what submitted the job, declared by the
+# submitter (dec 11, 2026 — jobs couldn't be attributed from the spool
+# alone). self-reported, for tracking/debugging, NOT an auth signal:
+# anyone who can submit can claim any origin. optional; absent reads
+# as "unknown". the charset/length cap keeps it a label, not a payload.
+ORIGIN_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def valid_origin(value):
+    """true iff value is a well-formed manifest.origin string.
+
+    1-64 chars of letters, digits, dash, underscore, dot -- a short
+    submitter label like "hardchats" or "bidipoqo-page". the same rule
+    is enforced at every acceptance point (api submit, connector
+    --origin, sign, verify) so a malformed origin is rejected where it
+    is declared, not silently mangled.
+    """
+    return isinstance(value, str) and bool(ORIGIN_RE.match(value))
 
 
 def eprint(*args):
@@ -304,6 +324,9 @@ def cmd_sign(args):
     if not isinstance(manifest["inputs"], list) or not isinstance(manifest["outputs"], list):
         eprint("error: manifest inputs and outputs must be lists")
         return 2
+    if "origin" in manifest and not valid_origin(manifest["origin"]):
+        eprint("error: manifest origin must be 1-64 chars of [A-Za-z0-9._-]")
+        return 2
 
     # host check at sign time too — the publisher should not sign an
     # untrusted url. tests that need a bad-host event craft it by hand.
@@ -436,6 +459,9 @@ def cmd_verify(args):
         return 3
     if not isinstance(event["manifest"]["inputs"], list) or not isinstance(event["manifest"]["outputs"], list):
         eprint("error: manifest inputs and outputs must be lists")
+        return 3
+    if "origin" in event["manifest"] and not valid_origin(event["manifest"]["origin"]):
+        eprint("error: manifest origin must be 1-64 chars of [A-Za-z0-9._-]")
         return 3
 
     state_dir = os.path.expanduser(args.state_dir)
