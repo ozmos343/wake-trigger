@@ -23,8 +23,15 @@ backend routes below; publicly they live under
 - `POST /api/bidipoqo/auth` — passcode → session cookie; `DELETE` logs out
 - `POST /api/bidipoqo/submit` — authed. signs a **freeform** event
   (type hardcoded, never taken from the client) and queues it
+- `POST /api/bidipoqo/submit-machine` — machine bearer
+  (`BIDIPOQO_SUBMIT_TOKEN`, no session). same signing/storage as
+  `/submit`, text cap 20000, for programmatic dispatchers
 - `GET /api/bidipoqo/payload?id=bp-...` — public. the stored payload
-- `GET /api/bidipoqo/status?id=bp-...` — authed. pending | ok | error
+- `GET /api/bidipoqo/status?id=bp-...` — ui session or machine bearer.
+  pending | ok | needs | error. the machine form lets a dispatcher
+  that submitted via `/submit-machine` poll for the result it will
+  deliver itself (the bouncer daemon's `/ai` command: the worker only
+  answers, the daemon posts)
 - `GET /api/bidipoqo/pending` — bridge. unclaimed signed events
 - `POST /api/bidipoqo/claim` — bridge. claim an event id
 - `POST /api/bidipoqo/result` — bridge. push a worker result back
@@ -54,6 +61,9 @@ systemd `EnvironmentFile`:
 - `BIDIPOQO_UI_SECRET` — hmac secret for session cookies (falls back
   to the passcode hash, then the passcode)
 - `BIDIPOQO_BRIDGE_TOKEN` — bearer token for the bridge endpoints (required)
+- `BIDIPOQO_SUBMIT_TOKEN` — bearer token for the machine endpoints
+  (`/submit-machine` + `/status` polling; optional, machine callers
+  401 without it)
 - `BIDIPOQO_PUBLISHER_PRIVATE_KEY` — path to the ed25519 publisher pem
   (default `./publisher-private.pem`, mode 600)
 - `BIDIPOQO_PUBLIC_BASE` — public base for payload urls

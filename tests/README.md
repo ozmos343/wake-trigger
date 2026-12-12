@@ -2,6 +2,9 @@
 
 run: `python3 tests/test-harness.py`
 run: `python3 tests/test-bridge.py`
+run: `python3 tests/test-service.py` (stubs fastapi, which only lives
+in the ec2 venv, and calls the service endpoint coroutines directly;
+covers the /status auth matrix — ui session and machine bearer)
 
 serves a test payload from a local http server and maps
 `test.casuconsulto.click` to 127.0.0.1 with curl `--resolve`, so the

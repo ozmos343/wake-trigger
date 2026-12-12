@@ -35,6 +35,10 @@
     {
       "path": "tests/test-bridge.py",
       "title": "bridge tests against a local fake hub"
+    },
+    {
+      "path": "tests/test-service.py",
+      "title": "service tests: /status auth matrix (ui session + machine bearer), fastapi stubbed"
     }
   ],
   "description": "bidipoqo wake-trigger pub-sub: signed events wake an agent worker through a spool + hook poll; results return through a reply spool / bridge.",
