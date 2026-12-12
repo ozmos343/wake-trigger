@@ -152,6 +152,68 @@ python3 ~/workspace/custom-connectors/custom.bidipoqo/bin/bidipoqo.py submit --t
   `/submit` and `/submit-machine`; jobs with no declared origin
   read as `unknown`.
 
+- every job is turn 1 of a chain named by its id: `manifest.chain`
+  {id, turn, parent_id, turn_cap, started_at, deadline_at} is
+  signed into the manifest. `--turn-cap N` / `--deadline-seconds N`
+  tighten chain policy for this chain (default 10 turns / 3600s;
+  env `WAKE_CHAIN_TURN_CAP` / `WAKE_CHAIN_DEADLINE_SECONDS` and
+  `~/.config/wake-trigger/config.json` `chain_policy` narrow it
+  further, per origin). flags that try to loosen policy are refused
+  before signing. a good call prints the chain metadata too:
+  `{"id": ..., "origin": ..., "chain": {...}, "payload_url": ...}`.
+
+## chaining: continue a chain waiting on needs
+
+chaining is a bidipoqo service feature (dec 11, 2026). a worker turn
+that needs something it cannot do (send a chat message, drive the
+live browser) returns `details.done: false` with a `needs` block +
+`proof` instead of failing. the main agent is woken (hook poll of
+spool state, deduped once per chain+turn), executes the needs block
+with its own tools, and submits a continuation. consumers never
+template the return contract into payloads.
+
+- read authoritative chain state before acting on a wake/handoff —
+  handoff text can duplicate, spool state cannot:
+
+```text
+python3 ~/workspace/custom-connectors/custom.bidipoqo/bin/bidipoqo.py chain-status --chain bp-...
+```
+
+  prints `{id, origin, turn, turn_cap, deadline_at, chain_state,
+  answer, needs, proof, error, turns}` with chain_state working |
+  waiting-on-needs | done | failed. unknown chain prints
+  `chain_state: "unknown"` and exits 1.
+
+- continue the chain after executing the needs block. `--text` is
+  what was done plus the proof to verify; linkage, turn counting,
+  origin/cap/deadline inheritance, and the previous-context +
+  new-information context files are mechanical:
+
+```text
+python3 ~/workspace/custom-connectors/custom.bidipoqo/bin/bidipoqo.py continue --chain bp-... --text "delivered the message; proof: it appears in the bidipoqo chat"
+```
+
+  (`submit --chain bp-... --text ...` is the same command.)
+  refusals, all before signing: unknown chain, chain not
+  waiting-on-needs, a next turn already exists (single-flight —
+  parallel retries cannot branch the chain), cap/deadline already
+  exceeded, or the needs result does not match a signed event (an
+  unsigned result file alone cannot mint a signed continuation
+  under the chain's origin). the continuation worker verifies the
+  proof with its own tools, then finishes (`done: true` + `answer`)
+  or returns a fresh needs block; the chain iterates until done,
+  the turn cap, or the deadline. expiry is a failed chain naming
+  where it stalled, never a silent hang.
+
+- wait for a chain to finish:
+
+```text
+python3 ~/workspace/custom-connectors/custom.bidipoqo/bin/bidipoqo.py wait --chain bp-... --timeout 300
+```
+
+  polls local chain state every 5s; prints the aggregate and exits
+  0 on done, 1 on failed/timeout.
+
 ## submit a deploy-wordspace job
 
 - `submit` takes a `--type` flag (default `freeform`). for

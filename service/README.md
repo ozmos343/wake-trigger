@@ -32,15 +32,26 @@ backend routes below; publicly they live under
     `manifest.origin` so the job can be attributed from the spool,
     result, and worker report. self-reported, for tracking, not an
     auth signal. absent = `unknown`; malformed = 400, nothing queued
+  - both submits stamp `manifest.chain` (the job is turn 1 of a
+    chain named by its id) and accept an optional tighter chain
+    policy request `{"chain": {"turn_cap": N, "deadline_seconds": N}}`
+    — requests may only tighten service config, never loosen it
 - `GET /api/bidipoqo/payload?id=bp-...` — public. the stored payload
 - `GET /api/bidipoqo/status?id=bp-...` — ui session or machine bearer.
-  pending | ok | needs | error. the machine form lets a dispatcher
-  that submitted via `/submit-machine` poll for the result it will
-  deliver itself (the bouncer daemon's `/ai` command: the worker only
-  answers, the daemon posts)
+  legacy per-job status pending | ok | needs | error, plus chain
+  aggregation on the original id: `chain_state` working |
+  waiting-on-needs | done | failed with `answer` / `needs` / `proof`
+  / `error`. intermediate needs never reads as completion or
+  failure; consumers post only on done/failed. the machine form
+  lets a dispatcher that submitted via `/submit-machine` poll for
+  the result it will deliver itself (the bouncer daemon's `/ai`
+  command: the worker only answers, the daemon posts)
 - `GET /api/bidipoqo/pending` — bridge. unclaimed signed events
 - `POST /api/bidipoqo/claim` — bridge. claim an event id
 - `POST /api/bidipoqo/result` — bridge. push a worker result back
+  (hash re-posts replace a turn; chain turns aggregate server-side)
+- `POST /api/bidipoqo/chain-turn` — bridge. report a chain
+  continuation turn started, so status reads working
 - `GET /health` — smoke test
 
 payloads live at `https://api.casuconsulto.click/bidipoqo/api/bidipoqo/payload?id=...`.
@@ -75,6 +86,12 @@ systemd `EnvironmentFile`:
 - `BIDIPOQO_PUBLIC_BASE` — public base for payload urls
   (default `https://api.casuconsulto.click/bidipoqo`)
 - `BIDIPOQO_DATA_DIR` — sqlite dir (default `./data`)
+- `BIDIPOQO_CHAIN_TURN_CAP` — default chain turn cap (default 10)
+- `BIDIPOQO_CHAIN_DEADLINE_SECONDS` — default total chain deadline
+  (default 3600)
+- `BIDIPOQO_CHAIN_ORIGIN_POLICY` — json per-origin overrides, e.g.
+  `{"hardchats": {"turn_cap": 3, "deadline_seconds": 900}}`; submit
+  requests may only tighten these, never loosen
 - `BIDIPOQO_HOST` / `BIDIPOQO_PORT` — bind (default `127.0.0.1:8004`;
   caddy terminates tls on public `:443` and proxies to `:8004` — the
   two ports must differ, or caddy proxies plaintext http back into

@@ -187,17 +187,39 @@ for the service itself.
   (`Authorization: Bearer <token>`) returns
   `{ok, events: [...]}`; each event is atomic-written to
   `~/hooks/spool/in/<id>.json`, then `POST /api/bidipoqo/claim {id}`.
-- push: result files in `~/hooks/spool/out/` whose id is not in
-  `~/hooks/state/wake-trigger/bridge-uploaded` are `POST`ed to
-  `/api/bidipoqo/result {id, result}` and marked uploaded on success.
+- push: result files in `~/hooks/spool/out/` are `POST`ed to
+  `/api/bidipoqo/result {id, result}` whenever their content hash
+  changes (chain turns replace earlier turns server-side), enriched
+  with chain/origin from the signed processing event. chain
+  continuation starts are reported to `/api/bidipoqo/chain-turn` so
+  status reads working, not stuck on the previous needs.
 - lock: `~/hooks/state/wake-trigger/bridge.lock` (flock) — a sync
   already running means this one skips.
 - failure: always exits 0, never raises, ~10s total budget, errors to
   stderr only. the hook can never break because of the bridge.
 
 test it: `python3 tests/test-bridge.py` drives it against a local
-fake hub (8 checks: no-config no-op, wrong token, full round trip,
-result posted exactly once, locked skip).
+fake hub (15 checks: no-config no-op, wrong token, round trip, hash
+re-post, chain enrichment, locked skip).
+
+## chaining
+
+chaining is a service feature (dec 11, 2026), not a per-consumer
+convention: a worker turn that needs something it cannot do (send a
+chat message, drive the live browser) returns `done: false` with a
+`needs` block + `proof`; the main agent is woken, executes it with
+its own tools, and submits a continuation turn; the worker verifies
+the proof and finishes or needs again. every job is turn 1 of a
+chain named by its id, linkage in the signed `manifest.chain`,
+origin keying chains by consumer. consumers submit, poll `/status`
+on the original id (`chain_state`: working / waiting-on-needs /
+done / failed, plus answer/needs/proof/error), and act only on
+done/failed. turn cap + deadline are service config (default 10 /
+3600s, per-origin overrides, submit requests only tighten); expiry
+fails the chain naming where it stalled. the wake polls spool state
+(`hooks/chain-scan.py`, deduped once per chain+turn), never trusting
+completion handoffs. design record + consumer contract:
+`docs/multiturn-tool-calling.md`.
 
 ## sharp edges
 

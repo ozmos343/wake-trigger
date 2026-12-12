@@ -1,6 +1,10 @@
 # multi-turn bidipoqo: workers as tools, tool calling all the way down
 
-draft spec, 2026-12-09. status: for discussion, not built.
+draft spec, 2026-12-09. status: **built 2026-12-11** — chaining is a
+bidipoqo service feature now, not a per-consumer convention (oz's
+call, after hardchats /ai shipped and needed it). the framing and
+decisions below are the design record; "as built" at the end is the
+implemented reality and wins where they differ.
 
 ## the framing
 
@@ -238,3 +242,78 @@ the invocation mechanism for the loop. the invocation path is option c
 (local key-signed spool injection). context files live on the local
 payload server under `/context`. `needs` / `done` / `proof` is the
 return vocabulary.
+
+## as built (2026-12-11)
+
+chaining is native: consumers submit, poll one handle, post final.
+nobody templates the return contract into payloads, and nobody builds
+a parallel orchestrator.
+
+- **every job is turn 1 of a chain named by its id.** linkage lives
+  in the signed manifest: `manifest.chain` {id, turn, parent_id,
+  turn_cap, started_at, deadline_at}, stamped at submit on both api
+  paths (`/submit`, `/submit-machine`) and by the connector.
+  harness sign/verify validate its shape; a tampered chain fails the
+  signature like anything else in the manifest. `manifest.origin`
+  (dec 11, earlier that night) keys chains by consumer.
+- **return contract lives in the worker prompt.** freeform result
+  `details` always carry `origin`, `chain`, `request`, and exactly
+  one of `done: true` + `answer`, or `done: false` + `needs` +
+  `proof`. continuation turns verify proof with their own tools and
+  may return needs again; the chain iterates.
+- **chain state is pollable on the original id.** `/status` (ui
+  session or machine bearer) returns the legacy per-job status plus
+  `chain_state` — working / waiting-on-needs / done / failed — with
+  `answer` / `needs` / `proof` / `error`. intermediate needs never
+  reads as completion or failure. aggregation is sqlite-backed in
+  the service; earliest done wins if turns race; cap/deadline
+  failure is derived in aggregation and names the stall, and a late
+  done still completes the chain. this resolves open decision 2
+  (latest state on the original handle, turn history kept behind
+  it) and the page-waits requirement.
+- **the bridge re-posts by content hash** (open decision 3), with
+  chain/origin enrichment from the signed processing event, and
+  reports turn-started to the service (`/chain-turn`) so a claimed
+  continuation reads as working, not stuck on the previous needs.
+- **wake on needs polls spool state, not handoffs.** completion
+  handoffs proved unreliable (duplicates, dec 9), so
+  `hooks/chain-scan.py` runs inside the hook poll: a needs (or
+  cap/deadline-failed) turn whose result matches its signed event
+  wakes once per chain+turn with the needs block + chain context.
+  stale needs and already-continued chains never wake. the woken
+  worker re-reads authoritative state (`chain-status`) and relays
+  to the main agent; it never executes needs itself. the main
+  agent executes with its own tools and continues the chain.
+- **continuation is mechanical.** `bidipoqo.py continue --chain
+  <original-id> --text "<what was done + proof>"` derives linkage,
+  turn number, and origin/cap/deadline inheritance from spool
+  state, publishes previous-context + new-information files under
+  `/context`, and declares them as manifest inputs. refusals before
+  signing: unknown chain, not waiting-on-needs, next turn already
+  exists (single-flight — parallel retries cannot branch), or the
+  needs result does not match a signed event (an unsigned result
+  file alone cannot mint a signed continuation under the chain's
+  origin). `chain-status` and `wait --chain` read the same local
+  aggregation.
+- **turn cap + deadline are service config** (open decision 6):
+  default 10 turns / 3600s. per-origin policy via
+  `BIDIPOQO_CHAIN_ORIGIN_POLICY` (e.g. hardchats cap 3 for /ai);
+  submit requests may only tighten, never loosen, on both the api
+  and the connector (`--turn-cap` / `--deadline-seconds`, env
+  `WAKE_CHAIN_TURN_CAP` / `WAKE_CHAIN_DEADLINE_SECONDS`, config
+  `chain_policy`). expiry is a failed chain naming where it
+  stalled, surfaced in `/status` and by the wake — never a silent
+  hang.
+- **design-review holes, folded in** (worker review, dec 11):
+  unsigned needs/results minting signed continuations (signed-event
+  match + event/result turn agreement required), wake dedupe not
+  being exactly-once (dedupe + authoritative `chain-status` re-read
+  before acting, so a duplicate wake cannot repeat side effects),
+  and branch/terminal races (single-flight continuation,
+  earliest-done arbitration in aggregation).
+
+consumer contract (hardchats /ai is the reference consumer): submit
+via machine-submit with `origin` declared, poll `/status` on the
+returned id with the machine bearer, post nothing until
+`chain_state` is done (post `answer`) or failed (post/surface
+`error`). waiting-on-needs and working both mean keep polling.

@@ -70,6 +70,18 @@ fields:
   `unknown`. the worker copies it into the result `details.origin`
   and names it in its report, so jobs are attributable after the fact
   (added dec 11, 2026, after unattributable jobs landed in the spool).
+  `chain` is the chaining linkage (added dec 11, 2026): every job is
+  turn 1 of a chain named by its id, and `manifest.chain` carries
+  `{id, turn, parent_id, turn_cap, started_at, deadline_at}` —
+  validated at sign and verify, unknown keys rejected. a worker turn
+  returns `details.done: true` + `details.answer`, or
+  `details.done: false` + `details.needs` + `details.proof` when it
+  needs the main agent to do something it cannot; the main agent
+  executes the needs block and submits a continuation turn (turn+1,
+  parent_id = previous turn's job id, context by file). chain state
+  aggregates on the original id: working / waiting-on-needs / done /
+  failed, earliest done wins, cap/deadline expiry fails naming the
+  stall. see `docs/multiturn-tool-calling.md` ("as built").
 - `payload_url`: where the actual payload lives. host must be the
   configured trusted domain or end in `.<trusted domain>` (default
   `casuconsulto.click`).
