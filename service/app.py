@@ -19,6 +19,11 @@ upstash kv is replaced by a local sqlite db under the service dir.
   POST /api/bidipoqo/submit-machine — machine auth (Bearer
        BIDIPOQO_SUBMIT_TOKEN, no session cookie). same signing/storage
        code path as /submit, type hardcoded freeform, text cap 20000.
+       both submits accept an optional origin string (declared
+       submitter label, e.g. "hardchats", "bidipoqo-page"), validated
+       and carried in the signed manifest as manifest.origin so jobs
+       can be attributed from the spool/result. self-reported, for
+       tracking/debugging, not an auth signal; absent = unknown.
   GET  /api/bidipoqo/payload?id=bp-... — public. the stored payload json
   GET  /api/bidipoqo/status?id=bp-...  — ui session or machine bearer
        (BIDIPOQO_SUBMIT_TOKEN). pending | ok | needs | error
@@ -92,6 +97,9 @@ EVENT_TTL_SECONDS = 3600
 SESSION_COOKIE_NAME = "bidipoqo_session"
 SESSION_COOKIE_PATH = "/bidipoqo"
 ID_RE = re.compile(r"^bp-\d{8}-\d{6}-[0-9a-f]{6}$")
+# manifest.origin rule, mirrored in harness.valid_origin: a short
+# declared submitter label, never a payload.
+ORIGIN_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 ALLOWED_ORIGINS = ["https://casuconsulto.click", "https://bidipoqo.casuconsulto.click"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -176,6 +184,25 @@ def clean_text(text, max_chars=MAX_TEXT):
     if not t or len(t) > max_chars:
         return None
     return t
+
+
+def clean_origin(value):
+    """validate a declared submit origin.
+
+    returns the origin string, None when absent (field omitted or
+    null -- the job's origin reads as unknown, existing clients keep
+    working), or False when present but malformed (caller answers
+    400). origin is self-reported by the submitter and lands in the
+    signed manifest, so it is attributable after signing but proves
+    nothing about who really sent it: tracking, not auth. rejected
+    rather than sanitised, so attribution is never silently mangled.
+    rule mirrors harness.valid_origin.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str) and ORIGIN_RE.match(value):
+        return value
+    return False
 
 
 def timing_safe_equal(a, b):
@@ -532,9 +559,11 @@ async def auth(request: Request):
 async def submit(request: Request):
     """POST /api/bidipoqo/submit -- ui-authed freeform submit.
 
-    body {text} (max 2000 chars). the job type is hardcoded freeform in
-    store_event and never taken from the client: the web form is an
-    idea/instruction inbox for the agent worker, not a general job api.
+    body {text, origin?} (text max 2000 chars). the job type is
+    hardcoded freeform in store_event and never taken from the client:
+    the web form is an idea/instruction inbox for the agent worker, not
+    a general job api. origin is an optional declared submitter label
+    (see clean_origin) carried in the signed manifest.
     answers {ok, id}; poll /status with that id.
     """
     if not authed_ui(request):
@@ -546,8 +575,11 @@ async def submit(request: Request):
     text = clean_text(body.get("text"))
     if text is None:
         return err(400, "text is required, max 2000 chars")
+    origin = clean_origin(body.get("origin"))
+    if origin is False:
+        return err(400, "origin must be 1-64 chars of [A-Za-z0-9._-]")
     try:
-        event_id = store_event(text)
+        event_id = store_event(text, origin=origin)
     except Exception as exc:
         return err(503, str(exc))
     return ok({"id": event_id})
@@ -562,8 +594,11 @@ async def submit_machine(request: Request):
 
     same signing/storage as /submit (store_event), different door:
     machine auth instead of a session, 20000-char cap instead of 2000,
-    for programmatic dispatchers (e.g. tasks api). 401s outright when
-    BIDIPOQO_SUBMIT_TOKEN is unset.
+    for programmatic dispatchers (e.g. tasks api, the bouncer daemon's
+    /ai command). body {text, origin?}: origin is the optional declared
+    submitter label carried in the signed manifest -- machine
+    submitters are exactly who attribution matters for. 401s outright
+    when BIDIPOQO_SUBMIT_TOKEN is unset.
     """
     if not authed_machine(request):
         return err(401, "unauthorized")
@@ -574,16 +609,25 @@ async def submit_machine(request: Request):
     text = clean_text(body.get("text"), max_chars=MAX_MACHINE_TEXT)
     if text is None:
         return err(400, "text is required, max 20000 chars")
+    origin = clean_origin(body.get("origin"))
+    if origin is False:
+        return err(400, "origin must be 1-64 chars of [A-Za-z0-9._-]")
     try:
-        event_id = store_event(text)
+        event_id = store_event(text, origin=origin)
     except Exception as exc:
         return err(503, str(exc))
     return ok({"id": event_id})
 
 
-def store_event(text):
+def store_event(text, origin=None):
     """sign a freeform event and queue it. shared by /submit and
-    /submit-machine; returns the new event id, raises on sign failure."""
+    /submit-machine; returns the new event id, raises on sign failure.
+
+    origin, when declared, goes into the manifest before signing, so
+    the signature covers it and it travels with the job into the
+    spool, the worker's result, and its report. absent origin leaves
+    the manifest exactly as before (reads as unknown downstream).
+    """
     now = datetime.now(timezone.utc)
     event_id = new_event_id(now)
     timestamp = iso_utc(now)
@@ -595,6 +639,8 @@ def store_event(text):
         "inputs": [payload_url],
         "outputs": ["~/hooks/spool/out/%s.json" % event_id],
     }
+    if origin is not None:
+        manifest["origin"] = origin
     fields = {
         "id": event_id,
         "type": "freeform",

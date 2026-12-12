@@ -88,12 +88,17 @@ def install_stubs():
 
 
 class FakeRequest:
-    """the request surface the endpoints read: headers, cookies, query."""
+    """the request surface the endpoints read: headers, cookies, query, body."""
 
-    def __init__(self, headers=None, cookies=None, query=None):
+    def __init__(self, headers=None, cookies=None, query=None, body=None):
         self.headers = {k.lower(): v for k, v in (headers or {}).items()}
         self.cookies = cookies or {}
         self.query_params = query or {}
+        self._body = json.dumps(body).encode("utf-8") if body is not None else b""
+
+    async def body(self):
+        """raw request body bytes, as starlette's Request.body returns."""
+        return self._body
 
 
 def load_app(data_dir):
@@ -188,6 +193,67 @@ def main():
             and resp.content["result"]["details"]["answer"] == "the answer",
             repr(resp.content),
         )
+
+        # origin: declared submitter label, validated, signed into the
+        # manifest. clean_origin: absent/null -> None (unknown, old
+        # clients unaffected), well-formed -> itself, malformed -> False.
+        check(
+            "clean_origin absent/null is None",
+            app.clean_origin(None) is None,
+        )
+        check(
+            "clean_origin well-formed passes",
+            app.clean_origin("hardchats") == "hardchats"
+            and app.clean_origin("bidipoqo-page") == "bidipoqo-page",
+        )
+        check(
+            "clean_origin malformed is False",
+            app.clean_origin("") is False
+            and app.clean_origin("has space") is False
+            and app.clean_origin("x" * 65) is False
+            and app.clean_origin(42) is False,
+        )
+
+        # submit-machine threads origin into the signed manifest;
+        # absent origin leaves the manifest without the field.
+        # signing needs the publisher key: point at the repo key when
+        # present (it is gitignored, so a fresh fork may not have it).
+        key_path = os.path.join(ROOT, "keys", "publisher-private.pem")
+        if os.path.isfile(key_path):
+            os.environ["BIDIPOQO_PUBLISHER_PRIVATE_KEY"] = key_path
+
+            def machine_submit(body):
+                req = FakeRequest(headers=machine, body=body)
+                return asyncio.run(app.submit_machine(req))
+
+            def stored_manifest(event_id):
+                conn = app.db()
+                raw = app.kv_get(conn, "events", event_id)
+                conn.close()
+                return json.loads(raw)["manifest"]
+
+            resp = machine_submit({"text": "hello", "origin": "hardchats"})
+            check(
+                "submit-machine with origin: ok, manifest carries it",
+                resp.status_code == 200
+                and stored_manifest(resp.content["id"]).get("origin") == "hardchats",
+                repr(resp.content),
+            )
+            resp = machine_submit({"text": "hello again"})
+            check(
+                "submit-machine without origin: ok, no origin field",
+                resp.status_code == 200
+                and "origin" not in stored_manifest(resp.content["id"]),
+                repr(resp.content),
+            )
+            resp = machine_submit({"text": "hello", "origin": "bad origin!"})
+            check(
+                "submit-machine malformed origin: 400, nothing queued",
+                resp.status_code == 400,
+                repr(resp.content),
+            )
+        else:
+            print("SKIP: submit-machine origin signing (no publisher key)")
 
         # machine token unset: machine auth fails closed, ui unaffected
         del os.environ["BIDIPOQO_SUBMIT_TOKEN"]
