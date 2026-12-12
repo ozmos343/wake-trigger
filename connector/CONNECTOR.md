@@ -316,9 +316,12 @@ curl -s http://127.0.0.1:8765/health
   exactly once per id from its uploaded list, so an updated result
   file is not re-posted without a bridge change.
 
-- the web api's cors policy allows exactly one origin,
-  `https://casuconsulto.click`, with credentials. the connector
-  does not use the browser, so this does not apply to it.
+- the web api's cors policy allows the consumer origins in
+  `ALLOWED_ORIGINS` in the service `app.py`, with credentials.
+  the connector does not use the browser, so this does not apply
+  to it — but wiring a new browser consumer up to bidipoqo
+  includes adding its origin (prod + preview) to that allowlist
+  and redeploying the service (standing rule, oz, dec 11, 2026).
 
 - the bridge endpoints (`pending`, `claim`, `result`) use a separate
   static bearer token that belongs to the bridge. they are not part
